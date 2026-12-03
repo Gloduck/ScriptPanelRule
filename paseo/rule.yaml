@@ -1,0 +1,875 @@
+# 管理当前 PATH 中 npm 对应的全局安装。命令行参数为固定命令或由规则选定的固定包名。
+# 文档：https://paseo.sh/docs/cli  https://developers.openai.com/codex/cli/
+# OpenCode 包名：https://opencode.ai/docs/  https://opencode.ai/v1/docs/
+id: paseo
+title: Paseo 管理
+description: 管理 Paseo CLI、本机后台 daemon、Codex CLI 和 OpenCode。安装操作需要 npm 及全局安装权限。
+platforms: [windows, macos, linux]
+
+templates:
+  # 执行命令并返回标准输出和错误输出；退出码非零时结束当前功能并显示诊断。
+  checkedCommand:
+    inputs: [command, args]
+    steps:
+      - id: process
+        use: runCommand
+        params:
+          command: {expr: 'inputs.command'}
+          args: {expr: 'inputs.args'}
+      - id: failed
+        when: {expr: 'steps.process.exitCode != 0'}
+        finish:
+          result: failed
+          message:
+            expr: >-
+              concat("命令失败：", inputs.command,
+              "\n", steps.process.stderr, steps.process.stdout)
+    outputs:
+      stdout: {expr: 'steps.process.stdout'}
+      stderr: {expr: 'steps.process.stderr'}
+
+  # 在当前 PATH 中查找 npm，缺失时提前结束安装、升级或卸载。
+  requireNpm:
+    steps:
+      - id: npm
+        use: commandExists
+        params:
+          command: npm
+      - id: missing
+        when: {expr: '!steps.npm.exists'}
+        finish:
+          result: failed
+          message: 未找到 npm。请先安装 npm 并加入当前 PATH。
+
+  # 运行指定 CLI 的 --version，从标准输出和错误输出中提取版本号。
+  cliVersion:
+    inputs: [name]
+    steps:
+      - id: prefixes
+        value:
+          paseo: "[Pp]aseo|[Pp]aseo-cli"
+          codex: "[Cc]odex|[Cc]odex-cli"
+          opencode: "[Oo]pen[Cc]ode"
+      - id: version
+        call: checkedCommand
+        params:
+          command: {expr: 'inputs.name'}
+          args: ["--version"]
+      - id: pattern
+        value:
+          expr: >-
+            concat("^[[:blank:]]*((", steps.prefixes[inputs.name],
+            ")[[:blank:]]+)?[vV]?([0-9]+[.][0-9]+[.][0-9]+([-+][[:alnum:]][[:alnum:].+-]*)?)[[:space:]]*$")
+    outputs:
+      number: {expr: 'regexExtract(concat(steps.version.stdout, "\n", steps.version.stderr), steps.pattern, 3)'}
+
+  # 检查当前 npm 全局目录里的两个 OpenCode 包，识别冲突并返回要管理的包名及版本范围。
+  openCodePackages:
+    steps:
+      - id: system
+        use: getSystemInfo
+      - id: listPackages
+        call: checkedCommand
+        params:
+          command: npm
+          args: ["ls", "--global", "--depth=0", "--json"]
+      - id: packages
+        value: {expr: 'parseJson(steps.listPackages.stdout).dependencies'}
+      - id: v1
+        value: {expr: 'steps.packages["opencode-ai"] != null'}
+      - id: v2
+        value: {expr: 'steps.packages["@opencode/cli"] != null'}
+      - id: conflict
+        when: {expr: 'steps.v1 && steps.v2'}
+        finish:
+          result: failed
+          message: "检测到两个 OpenCode npm 包共用一个命令，请先整理现有安装。"
+      - id: legacy
+        value: {expr: 'steps.v1 || (!steps.v2 && steps.system.platform == "windows")'}
+    outputs:
+      installed: {expr: 'steps.v1 || steps.v2'}
+      name: {expr: 'if(steps.legacy, "opencode-ai", "@opencode/cli")'}
+      spec: {expr: 'if(steps.legacy, "opencode-ai@1", "@opencode/cli@latest")'}
+
+  # 从 ~/.paseo/data-dir 读取自定义数据目录，缺省使用 ~/.paseo。为本次运行设置 PASEO_HOME 并清除远端目标。
+  paseoHome:
+    steps:
+      - id: system
+        use: getSystemInfo
+      - id: defaultHome
+        value: {expr: 'pathJoin(steps.system.platform, steps.system.userHome, ".paseo")'}
+      - id: preference
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.system.platform, steps.defaultHome, "data-dir")'}}
+      - id: saved
+        when: {expr: 'steps.preference.exists'}
+        use: readFile
+        params: {path: {expr: 'steps.preference.absolutePath'}, encoding: UTF-8}
+      - id: path
+        value: {expr: 'coalesce(steps.saved.content, steps.defaultHome)'}
+      - id: home
+        use: setEnv
+        params: {scope: run, name: PASEO_HOME, value: {expr: 'steps.path'}}
+      - id: clearEndpoint
+        use: deleteEnv
+        params: {scope: run, name: PASEO_HOST}
+    outputs:
+      path: {expr: 'steps.path'}
+      defaultHome: {expr: 'steps.defaultHome'}
+      platform: {expr: 'steps.system.platform'}
+      preference: {expr: 'steps.preference.absolutePath'}
+
+  # 查询所选目录的 daemon 状态；CLI 报已停止时，再用 PID 文件的近期心跳判断状态是否存疑。
+  daemonStatus:
+    steps:
+      - id: home
+        call: paseoHome
+      - id: status
+        use: runCommand
+        params:
+          command: paseo
+          args: [daemon, status, "--json"]
+      - id: failed
+        when: {expr: 'steps.status.exitCode != 0'}
+        finish:
+          result: failed
+          message: {expr: 'concat("查询 Paseo 状态失败：", steps.home.path, "\n", steps.status.stderr)'}
+      - id: state
+        value: {expr: 'parseJson(steps.status.stdout)'}
+      - id: unknown
+        when: {expr: 'steps.state.localDaemon != "running" && steps.state.localDaemon != "not_ready" && steps.state.localDaemon != "stopped"'}
+        finish:
+          result: failed
+          message: {expr: 'concat("CLI 没有返回本机 daemon 状态，数据目录：", steps.home.path)'}
+      - id: pidFile
+        when: {expr: 'steps.state.localDaemon == "stopped"'}
+        use: getPathInfo
+        params: {path: {expr: 'concat(steps.home.path, "/paseo.pid")'}}
+      - id: heartbeat
+        when: {expr: 'steps.pidFile.realPath != null'}
+        use: runCommand
+        params:
+          command: node
+          args:
+            - -e
+            - |
+              const fs = require('node:fs');
+              const file = require('node:path').join(process.env.PASEO_HOME, 'paseo.pid');
+              let recent = false;
+              try {
+                const fd = fs.openSync(file, 'r');
+                try {
+                  const lock = JSON.parse(fs.readFileSync(fd, 'utf8'));
+                  const ageMs = Date.now() - fs.fstatSync(fd).mtimeMs;
+                  // 0.15.3 每 30 秒更新一次；两轮以内只提示不确定，不能据此断言进程存活。
+                  recent = Number.isSafeInteger(lock.pid) && lock.pid > 0 && lock.heartbeat === true &&
+                    Number.isFinite(Date.parse(lock.startedAt)) && ageMs >= 0 && ageMs <= 60000;
+                } finally { fs.closeSync(fd); }
+              } catch (err) { if (err.code !== 'ENOENT') throw err; }
+              process.stdout.write(String(recent));
+      - id: heartbeatFailed
+        when: {expr: 'steps.pidFile.realPath != null && steps.heartbeat.exitCode != 0'}
+        finish:
+          result: failed
+          message: 无法核实所选数据目录中的 Paseo PID 记录。
+    outputs:
+      localDaemon: {expr: 'steps.state.localDaemon'}
+      connectedDaemon: {expr: 'steps.state.connectedDaemon'}
+      desktopManaged: {expr: 'steps.state.desktopManaged'}
+      uncertain: {expr: 'steps.state.localDaemon == "stopped" && steps.heartbeat.stdout == "true"'}
+      state: {expr: 'steps.state'}
+      json: {expr: 'steps.status.stdout'}
+      home: {expr: 'steps.home.path'}
+
+  # 读取本次运行的目录环境变量；变量未定义或为空时使用调用方给出的备用目录。
+  envDirectory:
+    inputs: [name, fallback]
+    steps:
+      - id: env
+        use: getEnv
+        params: {scope: run, name: {expr: 'inputs.name'}}
+    outputs:
+      path: {expr: 'if(coalesce(steps.env.value, "") == "", inputs.fallback, steps.env.value)'}
+
+  # 按 Codex 或 OpenCode 的配置路径优先级定位文件，并解析符号链接以便写入真实目标。
+  agentConfigPath:
+    inputs: [name]
+    steps:
+      - id: system
+        use: getSystemInfo
+      - id: explicit
+        when: {expr: 'inputs.name == "opencode"'}
+        use: getEnv
+        params: {scope: run, name: OPENCODE_CONFIG}
+      - id: xdg
+        when: {expr: 'inputs.name == "opencode" && coalesce(steps.explicit.value, "") == ""'}
+        call: envDirectory
+        params: {name: XDG_CONFIG_HOME, fallback: {expr: 'pathJoin(steps.system.platform, steps.system.userHome, ".config")'}}
+      - id: directory
+        when: {expr: 'coalesce(steps.explicit.value, "") == ""'}
+        call: envDirectory
+        params:
+          name: {expr: 'if(inputs.name == "codex", "CODEX_HOME", "OPENCODE_CONFIG_DIR")'}
+          fallback: {expr: 'if(inputs.name == "codex", pathJoin(steps.system.platform, steps.system.userHome, ".codex"), pathJoin(steps.system.platform, steps.xdg.path, "opencode"))'}
+      - id: jsonc
+        when: {expr: 'inputs.name == "opencode" && steps.directory != null'}
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.system.platform, steps.directory.path, "opencode.jsonc")'}}
+      - id: fallback
+        when: {expr: 'steps.jsonc.realPath == null'}
+        use: getPathInfo
+        params:
+          path: {expr: 'if(steps.directory == null, steps.explicit.value, pathJoin(steps.system.platform, steps.directory.path, if(inputs.name == "codex", "config.toml", "opencode.json")))'}
+      - id: file
+        value: {expr: 'coalesce(steps.fallback, steps.jsonc)'}
+      - id: linked
+        when: {expr: 'steps.file.type == "link" && steps.file.realPath != null'}
+        use: getPathInfo
+        params: {path: {expr: 'steps.file.realPath'}}
+      - id: invalid
+        when: {expr: 'steps.file.exists && steps.file.type != "file" && steps.linked.type != "file"'}
+        finish: {result: failed, message: {expr: 'concat("配置路径需要指向普通文件：", steps.file.absolutePath)'}}
+      - id: target  # 更新真实文件，让原有配置链接继续有效。
+        value: {expr: 'coalesce(steps.file.realPath, steps.file.absolutePath)'}
+    outputs:
+      file: {expr: 'steps.file.absolutePath'}
+      target: {expr: 'steps.target'}
+      directory: {expr: 'pathJoin(steps.system.platform, steps.target, "..")'}
+      exists: {expr: 'steps.file.exists'}
+
+  # 查询指定 Agent CLI 的版本、可执行文件位置及配置文件是否存在，供两个状态入口共用。
+  agentStatus:
+    inputs: [name, label]
+    steps:
+      - id: cli
+        use: commandExists
+        params:
+          command: {expr: 'inputs.name'}
+      - id: missing
+        when: {expr: '!steps.cli.exists'}
+        finish:
+          result: success
+          message: {expr: 'concat("未找到 ", inputs.label)'}
+      - id: version
+        call: cliVersion
+        params:
+          name: {expr: 'inputs.name'}
+      - id: config
+        call: agentConfigPath
+        params: {name: {expr: 'inputs.name'}}
+      - id: lines
+        value:
+          - {expr: 'concat(inputs.label, " 版本：", coalesce(steps.version.number, "未识别"))'}
+          - {expr: 'concat("命令路径：", steps.cli.path)'}
+          - {expr: 'concat("配置文件：", steps.config.file, if(steps.config.exists, "（已存在）", "（未创建）"))'}
+      - id: done
+        finish: {result: success, message: {expr: 'join(steps.lines, "\n")'}}
+
+  # 读取已有配置并回填编辑框；提交内容有变化时，将文本原样写入目标文件。
+  editAgentConfig:
+    inputs: [name]
+    steps:
+      - id: config
+        call: agentConfigPath
+        params:
+          name: {expr: 'inputs.name'}
+      - id: original
+        when: {expr: 'steps.config.exists'}
+        use: readFile
+        params: {path: {expr: 'steps.config.target'}, encoding: UTF-8}
+      - id: form
+        fields:
+          - key: content
+            title: {expr: 'concat("编辑配置文本：", steps.config.file)'}
+            type: textarea
+            value: {expr: 'steps.original.content'}
+      - id: missing
+        when: {expr: 'steps.form.content == null'}
+        finish:
+          result: failed
+          message: 未提交配置文本。
+      - id: unchanged
+        when: {expr: 'steps.config.exists && steps.form.content == steps.original.content'}
+        finish: {result: success, message: {expr: 'concat("配置内容未变更：", steps.config.file)'}}
+      - id: directory
+        use: createDirectory
+        params:
+          path: {expr: 'steps.config.directory'}
+      - id: save
+        use: createFile
+        params:
+          path: {expr: 'steps.config.target'}
+          content: {expr: 'steps.form.content'}
+          overwrite: true
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("已保存配置：", steps.config.file)'}
+
+  # 启停、升级或卸载前确认本机 daemon 状态；近期心跳与 CLI 结果冲突时中止操作。
+  localStateForChange:
+    steps:
+      - id: status
+        call: daemonStatus
+      - id: uncertain
+        when: {expr: 'steps.status.uncertain'}
+        finish:
+          result: failed
+          message: {expr: 'concat("Paseo 仍有近期心跳，但当前进程无法确认运行状态。请从启动该实例的用户环境管理：", steps.status.home)'}
+    outputs:
+      localDaemon: {expr: 'steps.status.localDaemon'}
+      desktopManaged: {expr: 'steps.status.desktopManaged'}
+
+  # 用当前 npm 全局安装指定包，随后运行其 CLI 确认安装后的版本。
+  installAndReadVersion:
+    inputs: [command, package]
+    steps:
+      - id: install
+        call: checkedCommand
+        params:
+          command: npm
+          args: [install, "--global", {expr: 'inputs.package'}]
+      - id: version
+        call: cliVersion
+        params: {name: {expr: 'inputs.command'}}
+    outputs:
+      version: {expr: 'coalesce(steps.version.number, "未识别")'}
+
+  # 共用 Paseo 和 Codex 的安装流程：先检查 npm，仅在 PATH 中找不到目标命令时安装。
+  installNpmCli:
+    inputs: [command, package, label]
+    steps:
+      - id: npm
+        call: requireNpm
+      - id: cli
+        use: commandExists
+        params: {command: {expr: 'inputs.command'}}
+      - id: present
+        when: {expr: 'steps.cli.exists'}
+        finish: {result: success, message: {expr: 'concat("已找到 ", inputs.label, " CLI，需要更新时请选择升级。")'}}
+      - id: package
+        call: installAndReadVersion
+        params: {command: {expr: 'inputs.command'}, package: {expr: 'inputs.package'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat(inputs.label, " 版本：", steps.package.version)'}}
+
+functions:
+  # 全局安装 @getpaseo/cli；已有 paseo 命令时提示从升级入口更新。
+  - id: installPaseo
+    group: Paseo
+    title: 安装 Paseo CLI
+    steps:
+      - id: install
+        call: installNpmCli
+        params: {command: paseo, package: "@getpaseo/cli@latest", label: Paseo}
+
+  # 核对全局包和实例归属，按需停止本机 daemon 后移除 CLI，保留数据目录。
+  - id: uninstallPaseo
+    group: Paseo
+    title: 卸载 Paseo CLI
+    steps:
+      - id: npm
+        call: requireNpm
+      - id: checkPackage
+        call: checkedCommand
+        params:
+          command: npm
+          args: ["ls", "--global", "--depth=0", "@getpaseo/cli"]
+      - id: state
+        call: localStateForChange
+      - id: desktop
+        when: {expr: 'steps.state.desktopManaged == true'}
+        finish:
+          result: failed
+          message: "请先在 Paseo Desktop 中停用它管理的 daemon，再管理 CLI。"
+      - id: stop
+        when: {expr: 'steps.state.localDaemon != "stopped"'}
+        call: checkedCommand
+        params:
+          command: paseo
+          args: ["daemon", "stop"]
+      - id: remove
+        call: checkedCommand
+        params:
+          command: npm
+          args: ["uninstall", "--global", "@getpaseo/cli"]
+      - id: done
+        finish:
+          result: success
+          message: "Paseo CLI 已卸载"
+
+  # 升级前按需停服并保留终端，升级后恢复原先运行的 daemon；升级失败时尝试重新启动。
+  - id: upgradePaseo
+    group: Paseo
+    title: 升级 Paseo CLI
+    steps:
+      - id: npm
+        call: requireNpm
+      - id: checkPackage
+        call: checkedCommand
+        params:
+          command: npm
+          args: ["ls", "--global", "--depth=0", "@getpaseo/cli"]
+      - id: state
+        call: localStateForChange
+      - id: desktop
+        when: {expr: 'steps.state.desktopManaged == true'}
+        finish:
+          result: failed
+          message: "请先在 Paseo Desktop 中停用它管理的 daemon，再管理 CLI。"
+      - id: stop
+        when: {expr: 'steps.state.localDaemon != "stopped"'}
+        call: checkedCommand
+        params:
+          command: paseo
+          args: ["daemon", "stop", "--keep-terminals"]
+      - id: restoreOnFailure
+        rollbackFor: stop
+        use: runCommand
+        params:
+          command: paseo
+          args: [daemon, start]
+      - id: upgrade
+        call: installAndReadVersion
+        params: {command: paseo, package: "@getpaseo/cli@latest"}
+      - id: resume
+        when: {expr: 'steps.state.localDaemon != "stopped"'}
+        call: checkedCommand
+        params:
+          command: paseo
+          args: ["daemon", "start"]
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("Paseo 版本：", steps.upgrade.version)'}
+
+  # 保存后续 Paseo 操作使用的数据目录；留空或选回默认目录会清除记录，数据迁移由用户处理。
+  - id: setPaseoHome
+    group: Paseo
+    title: 修改 Paseo 数据目录
+    steps:
+      - id: home
+        call: paseoHome
+      - id: form
+        fields:
+          - key: home
+            title: {expr: 'concat("当前目录：", steps.home.path, "。选择新目录，留空恢复默认。若要沿用已有数据，请手动迁移。")'}
+            type: file
+            mode: directory
+      - id: useDefault
+        value: {expr: 'steps.form.home == null || pathEquals(steps.home.platform, steps.form.home, steps.home.defaultHome)'}
+      - id: clear
+        when: {expr: 'steps.useDefault'}
+        use: deleteFile
+        params: {path: {expr: 'steps.home.preference'}}
+      - id: cleared
+        when: {expr: 'steps.useDefault'}
+        finish: {result: success, message: {expr: 'concat("已恢复默认数据目录：", steps.home.defaultHome)'}}
+      - id: directory
+        use: createDirectory
+        params: {path: {expr: 'steps.home.defaultHome'}}
+      - id: save
+        use: createFile
+        params: {path: {expr: 'steps.home.preference'}, content: {expr: 'steps.form.home'}, overwrite: true}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已设置数据目录：", steps.form.home)'}}
+
+  # 汇总 CLI 版本、本机 daemon、连接及配置状态；可用时补充进程树资源和 Agent 数量。
+  - id: statusPaseo
+    group: Paseo
+    title: 查看 Paseo 状态
+    steps:
+      - id: cli
+        use: commandExists
+        params:
+          command: paseo
+      - id: missing
+        when: {expr: '!steps.cli.exists'}
+        finish:
+          result: success
+          message: 未找到 Paseo CLI
+      - id: version
+        call: cliVersion
+        params:
+          name: paseo
+      - id: state
+        call: daemonStatus
+      - id: codex
+        use: commandExists
+        params: {command: codex}
+      - id: opencode
+        use: commandExists
+        params: {command: opencode}
+      - id: details
+        use: runCommand
+        params:
+          command: node
+          args:
+            - -e
+            - |
+              const fs = require('node:fs');
+              const path = require('node:path');
+              const { spawnSync } = require('node:child_process');
+              const [raw, version, executable, codex, opencode, uncertain] = process.argv.slice(1);
+              const s = JSON.parse(raw);
+              const home = process.env.PASEO_HOME;
+              const configFile = path.join(home, 'config.json');
+              let config;
+              try { config = JSON.parse(fs.readFileSync(configFile, 'utf8')); }
+              catch (err) { if (err.code === 'ENOENT') config = {}; }
+              // 把布尔开关转成中文状态，缺少配置时显示“使用默认值”。
+              const on = value => value == null ? '使用默认值' : value ? '已开启' : '已关闭';
+              // 按“名称：值”输出一行，用于展示完整状态报告。
+              const show = (name, value) => console.log(name + '：' + value);
+              // 执行状态查询命令，统一限制耗时和输出大小，并返回结果供各项分别判断。
+              const run = (cmd, args, opts) => spawnSync(cmd, args, {
+                encoding: 'utf8', windowsHide: true, timeout: 4500, maxBuffer: 8388608, ...opts
+              });
+              show('Paseo CLI', version + ' | ' + executable);
+              for (const [name, binary] of [['codex', codex], ['opencode', opencode]]) {
+                if (!binary) { show(name, '未安装'); continue; }
+                const result = process.platform === 'win32'
+                  ? run('cmd.exe', ['/d', '/c', name + ' --version'])
+                  : run(binary, ['--version']);
+                const number = /^\s*(?:(?:codex(?:-cli)?|opencode)\s+)?v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)\s*$/im
+                  .exec((result.stdout || '') + '\n' + (result.stderr || ''))?.[1];
+                show(name, (result.status === 0 && number || '版本未知') + ' | ' + binary);
+              }
+              show('数据目录', home);
+              if (uncertain === 'true') {
+                show('本机 daemon', '未确认运行（CLI 返回 stopped，PID 记录有近期心跳；请在启动实例的用户及进程环境中核对）');
+              } else {
+                const local = { running: '运行中', stopped: '已停止', not_ready: '尚未就绪' };
+                show('本机 daemon', local[s.localDaemon] || s.localDaemon);
+              }
+              show('连接状态', s.connectedDaemon || '未知');
+              if (s.note) show('连接说明', s.note);
+              if (s.daemonVersion) show('daemon 版本', s.daemonVersion);
+              if (s.pid || s.workerPid) show('PID', '主管 ' + (s.pid || '未知') + '，工作进程 ' + (s.workerPid || '未知'));
+              if (s.startedAt) show('启动时间', s.startedAt);
+              if (s.desktopManaged) show('管理方式', 'Paseo Desktop');
+              show('日志文件', s.logPath || path.join(home, 'daemon.log'));
+              const listen = s.listen || s.configuredListen;
+              show('监听地址' + (s.listen ? '' : '（配置）'), listen || '未知');
+              if (config) {
+                show('内置 Web UI（配置）', on(config.features?.webUi?.enabled));
+                const hostnames = config.daemon?.hostnames;
+                show('绑定域名（配置）', hostnames === true ? '所有域名' : (hostnames || []).join(', ') || '未配置');
+                show('密码（配置）', config.daemon?.auth?.password || process.env.PASEO_PASSWORD ? '已设置' : '未设置');
+              } else {
+                show('配置文件', configFile + '（读取或解析失败）');
+              }
+              if (listen && /^(\[[\da-fA-F:]+\]|[\w.-]+):\d+$/.test(listen)) {
+                show('Web 地址（需启用 Web UI）', 'http://' + listen.replace(/^0\.0\.0\.0:/, '127.0.0.1:').replace(/^\[::\]:/, '[::1]:'));
+              }
+              if (typeof s.relay?.enabled === 'boolean') show('中继（运行中）', on(s.relay.enabled));
+              else show('中继（配置）', config ? on(config.daemon?.relay?.enabled) : '未知');
+              const root = s.pid || s.workerPid;
+              if (root && process.platform !== 'win32') {
+                const ps = run('ps', ['-A', '-o', 'pid=,ppid=,pcpu=,rss='], {env: {...process.env, LC_ALL: 'C'}});
+                const rows = (ps.stdout || '').trim().split('\n').map(line => line.trim().split(/\s+/).map(Number));
+                const parent = new Map(rows.map(([pid, ppid]) => [pid, ppid]));
+                let cpu = 0, rss = 0;
+                for (const [pid, , percent, kib] of rows) {
+                  let p = pid;
+                  while (p && p !== root && p !== process.pid) p = parent.get(p);
+                  if (p === root) { cpu += percent; rss += kib; }
+                }
+                show('进程树资源', ps.status === 0 && parent.has(root) ?
+                  'CPU ' + cpu.toFixed(1) + '%，内存 ' + (rss / 1024).toFixed(1) + ' MiB' : '无法查询');
+              }
+              if (s.connectedDaemon === 'reachable') {
+                // Windows 的 npm shim 由 cmd 执行；命令及参数均为固定值。
+                const result = process.platform === 'win32'
+                  ? run('cmd.exe', ['/d', '/c', 'paseo ls --global --json'])
+                  : run('paseo', ['ls', '--global', '--json']);
+                let summary = '无法查询';
+                if (result.status === 0) {
+                  try {
+                    const agents = JSON.parse(result.stdout);
+                    const counts = new Map();
+                    for (const agent of agents) {
+                      const state = agent.status || '未知';
+                      counts.set(state, (counts.get(state) || 0) + 1);
+                    }
+                    const groups = [...counts].map(([name, count]) => name + ' ' + count);
+                    summary = agents.length + (groups.length ? '（' + groups.join('，') + '）' : '');
+                  } catch {}
+                }
+                show('未归档 Agent', summary);
+              }
+            - {expr: 'steps.state.json'}
+            - {expr: 'coalesce(steps.version.number, "版本未知")'}
+            - {expr: 'steps.cli.path'}
+            - {expr: 'coalesce(steps.codex.path, "")'}
+            - {expr: 'coalesce(steps.opencode.path, "")'}
+            - {expr: 'if(steps.state.uncertain, "true", "false")'}
+      - id: failed
+        when: {expr: 'steps.details.exitCode != 0'}
+        finish:
+          result: failed
+          message: {expr: 'concat("读取 Paseo 状态详情失败。\n", steps.details.stderr)'}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'steps.details.stdout'}
+
+  # 确认实例状态后，启动所选数据目录对应的本机 daemon，并显示 CLI 返回的结果。
+  - id: enablePaseo
+    group: Paseo
+    title: 启用 Paseo（启动本机 daemon）
+    steps:
+      - id: before
+        call: localStateForChange
+      - id: start
+        call: checkedCommand
+        params:
+          command: paseo
+          args: ["daemon", "start"]
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("本机 daemon 启动结果：", steps.start.stdout)'}
+
+  # 停止所选目录中的 daemon；若由 Paseo Desktop 管理，则提示在 Desktop 中操作。
+  - id: disablePaseo
+    group: Paseo
+    title: 停用 Paseo（停止本机 daemon）
+    steps:
+      - id: state
+        call: localStateForChange
+      - id: stopped
+        when: {expr: 'steps.state.localDaemon == "stopped"'}
+        finish:
+          result: success
+          message: "本机 daemon 已停止"
+      - id: desktop
+        when: {expr: 'steps.state.desktopManaged == true'}
+        finish:
+          result: failed
+          message: "请先在 Paseo Desktop 中停用它管理的 daemon，再管理 CLI。"
+      - id: stop
+        call: checkedCommand
+        params:
+          command: paseo
+          args: ["daemon", "stop"]
+      - id: done
+        finish:
+          result: success
+          message: "本机 daemon 已停止"
+
+  # 将用户选择的中继开关写入所选实例的 daemon.relay.enabled，并显示 CLI 的应用结果。
+  - id: setPaseoRelay
+    group: Paseo
+    title: 开启或关闭中继
+    steps:
+      - id: home
+        call: paseoHome
+      - id: choice
+        fields:
+          - key: enabled
+            title: 中继设置
+            type: select
+            required: true
+            options:
+              - label: 开启中继
+                value: "on"
+              - label: 关闭中继
+                value: "off"
+      - id: save
+        call: checkedCommand
+        params:
+          command: paseo
+          args: [daemon, config, set, daemon.relay.enabled, {expr: 'if(steps.choice.enabled == "on", "true", "false")'}]
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat(if(steps.choice.enabled == "on", "已保存中继设置：开启", "已保存中继设置：关闭"),
+              "\n", steps.save.stdout)
+
+  # 生成可复制的命令，用户在 SSH、普通终端或 Windows PowerShell 中自行输入密码。
+  - id: setPaseoPassword
+    group: Paseo
+    title: 查看 Paseo 设置密码命令
+    steps:
+      - id: home
+        call: paseoHome
+      - id: argument
+        value:
+          expr: >-
+            if(steps.home.platform == "windows" && regexExtract(steps.home.path, "[‘’‚‛]") != null,
+              concat("@'\n", steps.home.path, "\n'@"),
+              concat("'", join(split(steps.home.path, "'"), if(steps.home.platform == "windows", "''", "'\"'\"'")), "'"))
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("paseo daemon set-password --home ", steps.argument)'}
+
+  # 全局安装 @openai/codex；已有 codex 命令时提示从升级入口更新。
+  - id: installCodex
+    group: Codex
+    title: 安装 Codex CLI
+    steps:
+      - id: install
+        call: installNpmCli
+        params: {command: codex, package: "@openai/codex@latest", label: Codex}
+
+  # 从当前 npm 全局目录卸载 @openai/codex，保留用户配置。
+  - id: uninstallCodex
+    group: Codex
+    title: 卸载 Codex CLI
+    steps:
+      - id: npm
+        call: requireNpm
+      - id: remove
+        call: checkedCommand
+        params:
+          command: npm
+          args: ["uninstall", "--global", "@openai/codex"]
+      - id: done
+        finish:
+          result: success
+          message: "已从当前 npm 全局目录移除 Codex CLI"
+
+  # 确认当前 npm 已全局安装 @openai/codex，再升级到最新版并读取版本号。
+  - id: upgradeCodex
+    group: Codex
+    title: 升级 Codex CLI
+    steps:
+      - id: npm
+        call: requireNpm
+      - id: checkPackage
+        call: checkedCommand
+        params:
+          command: npm
+          args: ["ls", "--global", "--depth=0", "@openai/codex"]
+      - id: upgrade
+        call: installAndReadVersion
+        params: {command: codex, package: "@openai/codex@latest"}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("Codex 版本：", steps.upgrade.version)'}
+
+  # OpenCode 1/2 共用 opencode 命令。已有 npm 安装沿用对应版本线。
+  # 全新安装：macOS/Linux 选 V2，Windows 选官方支持 npm 的 V1。
+  # 本规则不接管通过独立二进制、安装脚本或其他包管理器安装的 OpenCode。
+  - id: installOpenCode
+    group: OpenCode
+    title: 安装 OpenCode
+    steps:
+      - id: npm
+        call: requireNpm
+      - id: packages
+        call: openCodePackages
+      - id: cli
+        use: commandExists
+        params:
+          command: opencode
+      - id: unmanaged
+        when: {expr: 'steps.cli.exists && !steps.packages.installed'}
+        finish:
+          result: failed
+          message: "当前 opencode 由其他安装方式提供，请使用原安装渠道管理。"
+      - id: present
+        when: {expr: 'steps.packages.installed'}
+        finish:
+          result: success
+          message: "已安装 OpenCode，需要更新时请选择升级。"
+      - id: install
+        call: installAndReadVersion
+        params: {command: opencode, package: {expr: 'steps.packages.spec'}}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("OpenCode 版本：", steps.install.version)'}
+
+  # 识别并卸载当前 npm 管理的 OpenCode 包；查无对应包时直接结束。
+  - id: uninstallOpenCode
+    group: OpenCode
+    title: 卸载 OpenCode
+    steps:
+      - id: npm
+        call: requireNpm
+      - id: packages
+        call: openCodePackages
+      - id: missing
+        when: {expr: '!steps.packages.installed'}
+        finish:
+          result: success
+          message: "当前 npm 全局目录中没有 OpenCode。"
+      - id: remove
+        call: checkedCommand
+        params:
+          command: npm
+          args: ["uninstall", "--global", {expr: 'steps.packages.name'}]
+      - id: done
+        finish:
+          result: success
+          message: "已从当前 npm 全局目录移除 OpenCode"
+
+  # 沿用已安装的 OpenCode 版本线升级，并读取升级后的 CLI 版本。
+  - id: upgradeOpenCode
+    group: OpenCode
+    title: 升级 OpenCode
+    steps:
+      - id: npm
+        call: requireNpm
+      - id: packages
+        call: openCodePackages
+      - id: missing
+        when: {expr: '!steps.packages.installed'}
+        finish:
+          result: failed
+          message: "当前 npm 全局目录中没有 OpenCode。"
+      - id: upgrade
+        call: installAndReadVersion
+        params: {command: opencode, package: {expr: 'steps.packages.spec'}}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("OpenCode 版本：", steps.upgrade.version)'}
+
+  # 显示 Codex CLI 的版本、命令路径和 config.toml 的位置及存在状态。
+  - id: statusCodex
+    group: Codex
+    title: 查看 Codex 状态
+    steps:
+      - id: status
+        call: agentStatus
+        params:
+          name: codex
+          label: Codex CLI
+
+  # 打开当前 Codex 的 config.toml 供编辑，提交后保存文本。
+  - id: configCodex
+    group: Codex
+    title: 设置 Codex 配置
+    steps:
+      - id: edit
+        call: editAgentConfig
+        params:
+          name: codex
+
+  # 显示 OpenCode CLI 的版本、命令路径和当前配置文件的位置及存在状态。
+  - id: statusOpenCode
+    group: OpenCode
+    title: 查看 OpenCode 状态
+    steps:
+      - id: status
+        call: agentStatus
+        params:
+          name: opencode
+          label: OpenCode
+
+  # 打开当前 OpenCode 配置供编辑，保留 JSON 或 JSONC 原文中的排版和注释。
+  - id: configOpenCode
+    group: OpenCode
+    title: 设置 OpenCode 配置
+    steps:
+      - id: edit
+        call: editAgentConfig
+        params:
+          name: opencode
