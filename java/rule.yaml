@@ -1,0 +1,620 @@
+id: java-env
+title: Java 环境管理
+description: 并行安装 OpenJDK（Temurin）和 GraalVM Community JDK，查看实际版本，切换已有 JDK，卸载所选安装。
+platforms: [windows, macos, linux]
+
+templates:
+  changeEnv:
+    inputs: [scope, name, mode, value]
+    steps:
+      - id: before  # 每次写入分别保存本范围的原文和类型
+        use: getEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+      - id: write
+        use: setEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+          mode: {expr: 'inputs.mode'}
+          value: {expr: 'inputs.value'}
+      - id: restore
+        rollbackFor: write
+        use: setEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+          mode: {expr: 'if(steps.before.isExpanded, "setExpanded", "set")'}
+          value: {expr: 'steps.before.rawValue'}
+
+  addJavaPath:
+    inputs: [scope, platform, home]
+    steps:
+      - id: path  # 读取本范围的 PATH 原文和展开方式
+        use: getEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH}
+      - id: reference  # 拼出引用 JAVA_HOME 的 bin 路径
+        value: {expr: 'pathJoin(inputs.platform, if(inputs.platform == "windows", "%JAVA_HOME%", "${JAVA_HOME}"), "bin")'}
+      - id: literalReference  # 检查旧路径里是否有按字面保存的变量名，例如目录名 $TEAM
+        value:
+          expr: >-
+            steps.path.exists && !steps.path.isExpanded &&
+            regexExtract(steps.path.rawValue, if(inputs.platform == "windows", "%[^%=]+%", "[$]([A-Za-z_][A-Za-z_0-9]*|[{][A-Za-z_][A-Za-z_0-9]*[}])")) != null
+      - id: prepare  # 可安全展开时才开启，让 PATH 随 JAVA_HOME 变化
+        when: {expr: '!steps.path.isExpanded && !steps.literalReference'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: setExpanded
+          value: {expr: 'if(steps.path.exists, steps.path.rawValue, if(inputs.platform == "windows", "", "${PATH}"))'}  # Unix 新建 PATH 时继承原有搜索目录
+      - id: prepend  # 把引用放到 PATH 首位，展开会改变旧路径时改用 JDK 的实际 bin 目录
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: prepend
+          value: {expr: 'if(steps.literalReference, pathJoin(inputs.platform, inputs.home, "bin"), steps.reference)'}
+
+  removeJavaPath:
+    inputs: [scope, platform, home]
+    steps:
+      - id: path
+        use: getEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH}
+      - id: items
+        value:
+          fixed: {expr: 'pathJoin(inputs.platform, inputs.home, "bin")'}
+          reference: {expr: 'pathJoin(inputs.platform, if(inputs.platform == "windows", "%JAVA_HOME%", "${JAVA_HOME}"), "bin")'}
+          alternate: {expr: 'if(inputs.platform == "windows", "%JAVA_HOME%/bin", "$JAVA_HOME/bin")'}
+      - id: removeFixed  # 较早的安装可能直接写入了旧 JDK 的绝对路径
+        when: {expr: 'steps.path.exists && pathListContains(inputs.platform, steps.path.rawValue, steps.items.fixed)'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: remove
+          value: {expr: 'steps.items.fixed'}
+      - id: removeReference
+        when: {expr: 'steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.items.reference)'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: remove
+          value: {expr: 'steps.items.reference'}
+      - id: removeAlternate  # 也清理 Unix 无大括号或 Windows 使用正斜杠的显式项
+        when: {expr: 'steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.items.alternate)'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: remove
+          value: {expr: 'steps.items.alternate'}
+
+  checkJdkDirectory:
+    inputs: [platform, home]
+    steps:
+      - id: bin  # 拼出所选 JDK 的 bin 路径
+        value: {expr: 'pathJoin(inputs.platform, inputs.home, "bin")'}
+      - id: java  # 在 bin 中查找 java
+        use: commandExists
+        params:
+          command: {expr: 'pathJoin(inputs.platform, steps.bin, executableName(inputs.platform, "java"))'}
+      - id: javac  # 在 bin 中查找 javac
+        use: commandExists
+        params:
+          command: {expr: 'pathJoin(inputs.platform, steps.bin, executableName(inputs.platform, "javac"))'}
+      - id: invalidJdk  # 缺少任一命令就停止
+        when: {expr: '!steps.java.exists || !steps.javac.exists'}
+        finish:
+          result: failed
+          message: 非法的JDK目录。
+    outputs:
+      java: {expr: 'steps.java.path'}
+      javac: {expr: 'steps.javac.path'}
+
+  verifyRunnableJdk:
+    inputs: [platform, home]
+    steps:
+      - id: jdk  # 确认目录中有 java 和 javac
+        call: checkJdkDirectory
+        params:
+          platform: {expr: 'inputs.platform'}
+          home: {expr: 'inputs.home'}
+      - id: java  # 运行 java -version
+        use: runCommand
+        params:
+          command: {expr: 'steps.jdk.java'}
+          args: ["-version"]
+      - id: javaFailed  # java 运行失败就停止
+        when: {expr: 'steps.java.exitCode != 0'}
+        finish:
+          result: failed
+          message:
+            expr: >-
+              if(steps.java.stderr == "", "java -version 执行失败。",
+                concat("java -version 执行失败：", steps.java.stderr))
+      - id: javac  # 运行 javac -version
+        use: runCommand
+        params:
+          command: {expr: 'steps.jdk.javac'}
+          args: ["-version"]
+      - id: javacFailed  # javac 运行失败就停止
+        when: {expr: 'steps.javac.exitCode != 0'}
+        finish:
+          result: failed
+          message:
+            expr: >-
+              if(steps.javac.stderr == "", "javac -version 执行失败。",
+                concat("javac -version 执行失败：", steps.javac.stderr))
+    outputs:
+      java: {expr: 'steps.jdk.java'}
+      javac: {expr: 'steps.jdk.javac'}
+      versionText: {expr: 'concat(steps.java.stderr, "\n", steps.java.stdout)'}
+
+  activateJdk:
+    inputs: [scope, platform, home, isGraal]
+    steps:
+      - id: bin  # 拼出新 JDK 的 bin 路径
+        value: {expr: 'pathJoin(inputs.platform, inputs.home, "bin")'}
+      - id: home  # 把 JAVA_HOME 设为新 JDK
+        call: changeEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: JAVA_HOME
+          mode: set
+          value: {expr: 'inputs.home'}
+      - id: prepend  # 把 JAVA_HOME 的 bin 引用放到 PATH 首位
+        call: addJavaPath
+        params:
+          scope: {expr: 'inputs.scope'}
+          platform: {expr: 'inputs.platform'}
+          home: {expr: 'inputs.home'}
+      - id: graal  # 选用 GraalVM 时设置 GRAALVM_HOME
+        when: {expr: 'inputs.isGraal'}
+        call: changeEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: GRAALVM_HOME
+          mode: set
+          value: {expr: 'inputs.home'}
+      - id: names  # 取本平台的 java 和 javac 文件名
+        value:
+          java: {expr: 'executableName(inputs.platform, "java")'}
+          javac: {expr: 'executableName(inputs.platform, "javac")'}
+      - id: commands  # 拼出两个命令应指向的完整路径
+        value:
+          java: {expr: 'pathJoin(inputs.platform, steps.bin, steps.names.java)'}
+          javac: {expr: 'pathJoin(inputs.platform, steps.bin, steps.names.javac)'}
+      - id: activeJava  # 查找 PATH 中实际使用的 java
+        use: commandExists
+        params:
+          command: {expr: 'steps.names.java'}
+      - id: activeJavac  # 查找 PATH 中实际使用的 javac
+        use: commandExists
+        params:
+          command: {expr: 'steps.names.javac'}
+      - id: wrongJdk  # 任一命令未指向新 JDK 就回滚
+        when:
+          expr: >-
+            !pathEquals(inputs.platform, steps.activeJava.path, steps.commands.java) ||
+            !pathEquals(inputs.platform, steps.activeJavac.path, steps.commands.javac)
+        finish:
+          result: failed
+          message: 当前 PATH 中的 java 或 javac 未指向所选 JDK
+
+  cleanJdk:
+    inputs: [scope, platform, home]
+    steps:
+      - id: javaHome  # 读取本范围的 JAVA_HOME
+        use: getEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: JAVA_HOME
+      - id: graalHome  # 读取本范围的 GRAALVM_HOME
+        use: getEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: GRAALVM_HOME
+      - id: matches  # 判断两个变量各自是否指向目标 JDK
+        value:
+          java: {expr: 'pathEquals(inputs.platform, steps.javaHome.value, inputs.home)'}
+          graal: {expr: 'pathEquals(inputs.platform, steps.graalHome.value, inputs.home)'}
+      - id: removeBin  # JAVA_HOME 匹配时移除其 PATH 引用
+        when: {expr: 'steps.matches.java'}
+        call: removeJavaPath
+        params:
+          scope: {expr: 'inputs.scope'}
+          platform: {expr: 'inputs.platform'}
+          home: {expr: 'inputs.home'}
+      - id: clearJavaHome  # 仅清除指向目标 JDK 的 JAVA_HOME
+        when: {expr: 'steps.matches.java'}
+        call: changeEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: JAVA_HOME
+          mode: set
+          value: null
+      - id: clearGraalHome  # 仅清除指向目标 JDK 的 GRAALVM_HOME
+        when: {expr: 'steps.matches.graal'}
+        call: changeEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: GRAALVM_HOME
+          mode: set
+          value: null
+
+functions:
+  - id: install
+    title: 安装 JDK
+    steps:
+      - id: system  # 读取平台、架构和管理员身份
+        use: getSystemInfo
+      - id: form  # 选择 JDK 发行版
+        fields:
+          - key: distribution
+            title: JDK 发行版
+            type: select
+            required: true
+            default: temurin
+            options:
+              - label: OpenJDK（Eclipse Temurin）
+                value: temurin
+              - label: GraalVM Community JDK
+                value: graalvm_community
+      - id: scope  # 按运行身份确定环境变量范围
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: envAccess  # 检查该范围的环境变量读写权限
+        use: checkEnvAccess
+        params:
+          scope: {expr: 'steps.scope'}
+      - id: envForm  # 有权限时询问是否写环境变量
+        when: {expr: 'steps.envAccess.readable && steps.envAccess.writable'}
+        fields:
+          - key: writeEnv
+            title: {expr: 'if(steps.system.isAdmin, "设置系统级 Java 环境变量", "设置当前用户的 Java 环境变量")'}
+            type: bool
+            default: false
+      - id: packages  # 查询适合本机的发行包
+        use: httpRequest
+        params:
+          method: GET
+          url: https://api.foojay.io/disco/v3.0/packages
+          query:
+            distribution: {expr: 'steps.form.distribution'}
+            operating_system: {expr: 'steps.system.platform'}
+            architecture: {expr: 'steps.system.architecture'}
+            libc_type: {expr: 'steps.system.libc'}
+            archive_type: {expr: 'if(steps.system.platform == "windows", "zip", "tar.gz")'}
+            package_type: jdk
+            release_status: ga
+            directly_downloadable: true
+      - id: queryFailed  # 查询失败就停止安装
+        when: {expr: 'steps.packages.statusCode != 200'}
+        finish:
+          result: failed
+          message: 查询 JDK 发行包失败
+      - id: builds  # 从响应中取出构建列表
+        value: {expr: 'parseJson(steps.packages.body).result'}
+      - id: noBuilds  # 没有可用构建就停止安装
+        when: {expr: 'listLength(steps.builds) == 0'}
+        finish:
+          result: failed
+          message: 当前平台和架构没有可用的发行包
+      - id: build  # 选择构建和安装父目录
+        fields:
+          - key: id
+            title: 选择版本及构建
+            type: select
+            required: true
+            options:
+              from: {expr: 'steps.builds'}
+              labelKey: filename
+              valueKey: id
+          - key: root
+            title: 安装父目录（每个构建使用独立子目录）
+            type: file
+            mode: directory
+            required: true
+      - id: writeSystemEnv  # 判断是否要写系统级环境变量
+        value: {expr: 'steps.scope == "system" && steps.envForm.writeEnv == true'}
+      - id: installAccess  # 检查能否进入父目录及创建子目录
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.build.root'}
+          traverseFor: {expr: 'if(steps.writeSystemEnv, "allUsers", "currentUser")'}
+      - id: accessDenied  # 无法创建 JDK 目录就停止安装
+        when: {expr: 'steps.installAccess.canCreateDirectory != true'}
+        finish:
+          result: failed
+          message: 无法在所选目录下创建 JDK 子目录，请选择有写入权限的目录。
+      - id: sharedPathDenied  # 普通用户无法进入安装父目录时停止
+        when: {expr: 'steps.writeSystemEnv && steps.installAccess.canTraverse == false'}
+        finish:
+          result: failed
+          message: 普通用户无法进入所选目录或其父目录，请选择可共享的安装目录。
+      - id: details  # 查询所选构建的下载信息
+        use: httpRequest
+        params:
+          method: GET
+          url: {expr: 'concat("https://api.foojay.io/disco/v3.0/ids/", steps.build.id)'}
+      - id: detailsFailed  # 获取下载信息失败就停止安装
+        when: {expr: 'steps.details.statusCode != 200'}
+        finish:
+          result: failed
+          message: 获取所选 JDK 的下载信息失败
+      - id: package  # 从响应中取出所选发行包
+        value: {expr: 'parseJson(steps.details.body).result[0]'}
+      - id: work  # 在安装父目录下创建临时目录
+        use: createTempDirectory
+        params:
+          parent: {expr: 'steps.build.root'}
+      - id: removeWork  # 回滚时删除临时目录
+        rollbackFor: work
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.work.path'}
+          recursive: true
+      - id: archive  # 下载并校验 JDK 压缩包
+        use: downloadFile
+        params:
+          url: {expr: 'steps.package.direct_download_uri'}
+          sha256Url: {expr: 'steps.package.checksum_uri'}
+          destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "downloads")'}
+      - id: unpack  # 解压 JDK 并去掉外层目录
+        use: extractArchive
+        params:
+          path: {expr: 'steps.archive.path'}
+          destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "jdk")'}
+          stripRoot: true
+      - id: relativeHome  # 确定包内主目录，macOS 用 Contents/Home
+        value: {expr: 'if(steps.system.platform == "macos", "Contents/Home", ".")'}
+      - id: verify  # 确认解压后的 java 和 javac 能运行
+        call: verifyRunnableJdk
+        params:
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'pathJoin(steps.system.platform, steps.unpack.path, steps.relativeHome)'}
+      - id: directoryName  # 用去掉后缀的包名作为安装目录名
+        value: {expr: 'fileName(steps.system.platform, steps.package.filename, ".zip", ".tar", ".tar.gz", ".tgz")'}
+      - id: installed  # 把解压后的 JDK 移入安装位置
+        use: moveDirectory
+        params:
+          source: {expr: 'steps.unpack.path'}
+          destination: {expr: 'pathJoin(steps.system.platform, steps.build.root, steps.directoryName)'}
+      - id: undoInstall  # 回滚时删除本次安装的 JDK
+        rollbackFor: installed
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.installed.path'}
+          recursive: true
+      - id: grantAccess  # 让所有用户可读取并运行新装的 JDK
+        when: {expr: 'steps.writeSystemEnv'}
+        use: grantPathAccess
+        params:
+          path: {expr: 'steps.installed.path'}
+          to: allUsers
+          access: readExecute
+          recursive: true
+      - id: installedOnly  # 仅安装时显示安装位置并结束
+        when: {expr: 'steps.envForm.writeEnv != true'}
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat("已安装到 ", steps.installed.path,
+                if(steps.envAccess.readable && steps.envAccess.writable, "", "。权限不足，已跳过环境变量设置。"))
+      - id: home  # 拼出安装后的 JDK 主目录
+        value: {expr: 'pathJoin(steps.system.platform, steps.installed.path, steps.relativeHome)'}
+      - id: previousHome  # 读取本范围原有的 JAVA_HOME
+        use: getEnv
+        params:
+          scope: {expr: 'steps.scope'}
+          name: JAVA_HOME
+      - id: clean  # 清理指向旧 JDK 的环境变量
+        when: {expr: 'coalesce(steps.previousHome.value, "") != ""'}
+        call: cleanJdk
+        params:
+          scope: {expr: 'steps.scope'}
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.previousHome.value'}
+      - id: activate  # 配置并验证新装的 JDK
+        call: activateJdk
+        params:
+          scope: {expr: 'steps.scope'}
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.home'}
+          isGraal: {expr: 'steps.form.distribution == "graalvm_community"'}
+      - id: done  # 显示已配置的 JDK 路径
+        finish:
+          result: success
+          message: {expr: 'concat("已安装并设置 Java 环境变量：", steps.home)'}
+
+  - id: current
+    title: 查看当前 Java 版本
+    steps:
+      - id: java  # 查找当前 PATH 中的 java
+        use: commandExists
+        params:
+          command: java
+      - id: missing  # 找不到 java 时提示并结束
+        when: {expr: 'steps.java.exists == false'}
+        finish:
+          result: success
+          message: 当前 PATH 中找不到 java
+      - id: version  # 运行当前 java -version
+        use: runCommand
+        params:
+          command: {expr: 'steps.java.path'}
+          args: ["-version"]
+      - id: versionFailed  # 命令执行失败就停止查询
+        when: {expr: 'steps.version.exitCode != 0'}
+        finish:
+          result: failed
+          message:
+            expr: >-
+              if(steps.version.stderr == "", "java -version 执行失败。",
+                concat("java -version 执行失败：", steps.version.stderr))
+      - id: versionNumber  # 从命令输出中提取版本号
+        value:
+          expr: >-
+            regexExtract(concat(steps.version.stderr, "\n", steps.version.stdout),
+            '^(openjdk|java) version "([0-9][^"[:space:]]*)"', 2)
+      - id: report  # 显示版本号和实际执行路径
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat("Java 版本：", coalesce(steps.versionNumber, "未识别"),
+              "\n执行路径：", steps.java.path)
+
+  - id: switch
+    title: 切换 Java 版本
+    steps:
+      - id: system  # 读取平台和管理员身份
+        use: getSystemInfo
+      - id: scope  # 按运行身份确定环境变量范围
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: envAccess  # 检查该范围的环境变量读写权限
+        use: checkEnvAccess
+        params:
+          scope: {expr: 'steps.scope'}
+      - id: envDenied  # 缺少读写权限就停止切换
+        when: {expr: '!steps.envAccess.readable || !steps.envAccess.writable'}
+        finish:
+          result: failed
+          message: {expr: 'if(steps.system.isAdmin, "无法读写系统级环境变量，无法切换 JDK。", "无法读写当前用户的环境变量，无法切换 JDK。")'}
+      - id: pick  # 选择要启用的 JDK 主目录
+        fields:
+          - key: home
+            title: JDK 主目录（含 bin/java 和 bin/javac，macOS 的 JDK 包选 Contents/Home）
+            type: file
+            mode: directory
+            required: true
+      - id: verify  # 确认所选 java 和 javac 能运行
+        call: verifyRunnableJdk
+        params:
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.pick.home'}
+      - id: sharedJava  # 系统级切换还要核对普通用户对两个程序的执行权限
+        when: {expr: 'steps.scope == "system"'}
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.verify.java'}
+          traverseFor: allUsers
+      - id: sharedJavac
+        when: {expr: 'steps.scope == "system"'}
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.verify.javac'}
+          traverseFor: allUsers
+      - id: sharedPathDenied
+        when: {expr: 'steps.scope == "system" && (steps.sharedJava.canExecute == false || steps.sharedJavac.canExecute == false)'}
+        finish:
+          result: failed
+          message: 普通用户无法进入 JDK 路径或执行 java、javac，请检查目录和程序的权限。
+      - id: isGraal  # 从版本信息识别 GraalVM
+        value: {expr: 'contains(steps.verify.versionText, "GraalVM")'}
+      - id: previousHome  # 读取本范围原有的 JAVA_HOME
+        use: getEnv
+        params:
+          scope: {expr: 'steps.scope'}
+          name: JAVA_HOME
+      - id: clean  # 清理指向旧 JDK 的环境变量
+        when: {expr: 'coalesce(steps.previousHome.value, "") != ""'}
+        call: cleanJdk
+        params:
+          scope: {expr: 'steps.scope'}
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.previousHome.value'}
+      - id: activate  # 配置并验证所选 JDK
+        call: activateJdk
+        params:
+          scope: {expr: 'steps.scope'}
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.pick.home'}
+          isGraal: {expr: 'steps.isGraal'}
+      - id: done  # 显示切换后的 JDK 路径
+        finish:
+          result: success
+          message: {expr: 'concat(if(steps.system.isAdmin, "已设置系统级 Java 环境变量：", "已设置当前用户的 Java 环境变量："), steps.pick.home)'}
+
+  - id: uninstall
+    title: 卸载指定 JDK
+    steps:
+      - id: system  # 读取平台和管理员身份
+        use: getSystemInfo
+      - id: pick  # 选择要删除的 JDK 安装目录
+        fields:
+          - key: root
+            title: 要完整删除的单个 JDK 安装目录（macOS 的 JDK 包选含 Contents 的目录）
+            type: file
+            mode: directory
+            required: true
+      - id: home  # 确定所选安装目录内的 JDK 主目录
+        value: {expr: 'if(steps.system.platform == "macos", pathJoin("macos", steps.pick.root, "Contents", "Home"), steps.pick.root)'}
+      - id: jdk  # 检查目标是否包含 java 和 javac
+        call: checkJdkDirectory
+        params:
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.home'}
+      - id: deleteAccess  # 检查能否删除整个安装目录
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.pick.root'}
+          recursive: true
+      - id: deleteDenied  # 无法完整删除就停止卸载
+        when: {expr: 'steps.deleteAccess.type != "directory" || steps.deleteAccess.canDelete != true'}
+        finish:
+          result: failed
+          message: 权限不足，无法完整删除所选 JDK。
+      - id: scope  # 按运行身份确定要清理的范围
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: envAccess  # 检查本范围的环境变量访问权限
+        use: checkEnvAccess
+        params:
+          scope: {expr: 'steps.scope'}
+      - id: envDenied  # 无法读取环境变量就停止卸载
+        when: {expr: '!steps.envAccess.readable'}
+        finish:
+          result: failed
+          message: {expr: 'if(steps.system.isAdmin, "无法读取系统级 Java 环境变量，无法卸载 JDK。", "无法读取当前用户的 Java 环境变量，无法卸载 JDK。")'}
+      - id: otherScope  # 确定还需检查的另一个范围
+        value: {expr: 'if(steps.scope == "user", "system", "user")'}
+      - id: otherJavaHome  # 读取另一范围的 JAVA_HOME
+        use: getEnv
+        params:
+          scope: {expr: 'steps.otherScope'}
+          name: JAVA_HOME
+      - id: otherGraalHome  # 读取另一范围的 GRAALVM_HOME
+        use: getEnv
+        params:
+          scope: {expr: 'steps.otherScope'}
+          name: GRAALVM_HOME
+      - id: inUse  # macOS 也检查引用整个安装目录的设置
+        when:
+          expr: >-
+            pathEquals(steps.system.platform, steps.otherJavaHome.value, steps.home) ||
+            pathEquals(steps.system.platform, steps.otherGraalHome.value, steps.home) ||
+            (steps.system.platform == "macos" &&
+              (pathEquals("macos", steps.otherJavaHome.value, steps.pick.root) ||
+               pathEquals("macos", steps.otherGraalHome.value, steps.pick.root)))
+        finish:
+          result: failed
+          message: {expr: 'if(steps.otherScope == "system", "系统级环境变量仍指向所选 JDK，请先调整该配置再卸载。", "当前账号的用户级环境变量仍指向所选 JDK，请先调整该配置再卸载。")'}
+      - id: clean  # 清理本范围指向所选 JDK 的环境变量
+        call: cleanJdk
+        params:
+          scope: {expr: 'steps.scope'}
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.home'}
+      - id: remove  # 删除所选 JDK 的安装目录
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.pick.root'}
+          recursive: true
+      - id: done  # 显示目录删除结果
+        finish:
+          result: success
+          message: {expr: 'if(steps.remove.removed, concat("已卸载 ", steps.pick.root), "所选目录已不存在")'}
