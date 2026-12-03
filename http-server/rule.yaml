@@ -1,0 +1,612 @@
+# scripts 步骤内嵌 Windows 和 Linux 脚本，运行时按平台写入临时目录。
+id: http-server
+title: HTTP 文件服务
+description: 通过本机 HTTP 地址浏览指定目录。自动发现当前用户启动的后台实例，可查看状态或选择关闭。
+platforms: [windows, linux]
+
+templates:
+  manage:
+    inputs: [action, target, directory]
+    steps:
+      - id: system
+        use: getSystemInfo
+      - id: windows
+        value: {expr: 'steps.system.platform == "windows"'}
+      - id: executable
+        value: {expr: 'if(steps.windows, "powershell.exe", "python3")'}
+      - id: runtime
+        use: commandExists
+        params:
+          command: {expr: 'steps.executable'}
+      - id: missing
+        when: {expr: '!steps.runtime.exists'}
+        finish:
+          result: failed
+          message: {expr: 'concat("找不到 ", steps.executable, "，请确认该命令可用。")'}
+      - id: scripts
+        value:
+          windows: |
+            # Windows PowerShell 5.1
+            param(
+                [Parameter(Position=0)][string]$Action,
+                [ValidateRange(1,65535)][int]$Port = 8080,
+                [string]$Instance,
+                [string]$Directory
+            )
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+            if ($Action -in @('-h','--help','help') -or !$Action) {
+                Write-Output @'
+            Start, stop or check a local static file server.
+              .\manage_http_server.ps1 start -Port 8080 -Directory "C:\files"
+              .\manage_http_server.ps1 stop
+              .\manage_http_server.ps1 status
+              -Port       Start port (default: 8080), or optional filter for stop/status
+              -Directory  Folder to serve (required for start)
+            '@
+                exit 0
+            }
+
+            function Write-FileResponse($Context, $Root, $StopTask) {
+                $req = $Context.Request
+                $res = $Context.Response
+                try {
+                    if (![Net.IPAddress]::IsLoopback($req.RemoteEndPoint.Address)) {
+                        $res.StatusCode = 403
+                        return
+                    }
+                    if ($req.HttpMethod -notin @('GET','HEAD')) {
+                        $res.StatusCode = 405
+                        $res.Headers['Allow'] = 'GET, HEAD'
+                        return
+                    }
+
+                    $path = $Root
+                    foreach ($part in $req.Url.AbsolutePath.Split('/')) {
+                        if (!$part) { continue }
+                        $name = [Uri]::UnescapeDataString($part)
+                        if ($name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
+                            $name -match '[. ]$|^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])([.]|$)') {
+                            $res.StatusCode = 403
+                            return
+                        }
+                        $path = [IO.Path]::Combine($path, $name)
+                        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+                            $res.StatusCode = 403
+                            return
+                        }
+                    }
+                    if ([IO.Directory]::Exists($path)) {
+                        if (!$req.Url.AbsolutePath.EndsWith('/')) {
+                            $res.RedirectLocation = $url + $req.Url.AbsolutePath.TrimStart('/') + '/' + $req.Url.Query
+                            $res.StatusCode = 301
+                            return
+                        }
+                        foreach ($name in @('index.html','index.htm')) {
+                            $index = [IO.Path]::Combine($path, $name)
+                            if ([IO.File]::Exists($index)) {
+                                if ([IO.File]::GetAttributes($index) -band [IO.FileAttributes]::ReparsePoint) {
+                                    $res.StatusCode = 403
+                                    return
+                                }
+                                $path = $index
+                                break
+                            }
+                        }
+                    }
+                    if ([IO.Directory]::Exists($path)) {
+                        $html = [Text.StringBuilder]::new('<!doctype html><meta charset="utf-8"><title>Directory</title><ul>')
+                        foreach ($entry in [IO.DirectoryInfo]::new($path).EnumerateFileSystemInfos()) {
+                            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                            $suffix = if ($entry.Attributes -band [IO.FileAttributes]::Directory) { '/' } else { '' }
+                            $href = [Uri]::EscapeDataString($entry.Name) + $suffix
+                            $label = [Net.WebUtility]::HtmlEncode($entry.Name) + $suffix
+                            [void]$html.Append(('<li><a href="{0}">{1}</a></li>' -f $href,$label))
+                        }
+                        $bytes = [Text.Encoding]::UTF8.GetBytes($html.Append('</ul>').ToString())
+                        $res.ContentType = 'text/html; charset=utf-8'
+                        $res.ContentLength64 = $bytes.Length
+                        if ($req.HttpMethod -eq 'GET') {
+                            $write = $res.OutputStream.WriteAsync($bytes, 0, $bytes.Length)
+                            if ([Threading.Tasks.Task]::WaitAny(@($write, $StopTask)) -eq 1) { $res.Abort(); return }
+                            [void]$write.GetAwaiter().GetResult()
+                        }
+                    } else {
+                        $file = [IO.File]::OpenRead($path)
+                        try {
+                            $res.ContentType = [Web.MimeMapping]::GetMimeMapping($path)
+                            $res.ContentLength64 = $file.Length
+                            if ($req.HttpMethod -eq 'GET') {
+                                $write = $file.CopyToAsync($res.OutputStream)
+                                if ([Threading.Tasks.Task]::WaitAny(@($write, $StopTask)) -eq 1) { $res.Abort(); return }
+                                [void]$write.GetAwaiter().GetResult()
+                            }
+                        } finally { $file.Dispose() }
+                    }
+                } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+                    $res.StatusCode = 404
+                } catch [UnauthorizedAccessException] {
+                    $res.StatusCode = 403
+                } finally { $res.Close() }
+            }
+
+            function Get-RunningServers {
+                $pipeDirectory = '\\.\pipe\'
+                $pattern = '^' + [regex]::Escape($pipeDirectory + $prefix) + '(([1-9][0-9]{0,4})-[a-f0-9]{32})$'
+                foreach ($path in [IO.Directory]::GetFiles($pipeDirectory)) {
+                    if ($path -notmatch $pattern) { continue }
+                    $id = $Matches[1]
+                    $number = [int]$Matches[2]
+                    if ($number -gt 65535 -or ($filterPort -and $number -ne $Port)) { continue }
+                    $label = "http://127.0.0.1:$number/"
+                    # The worker keeps its directory in a same-session, memory-only mapping.
+                    try {
+                        $map = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting(
+                            ('Local\' + $prefix + $id), [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+                        try {
+                            $reader = [IO.BinaryReader]::new($map.CreateViewStream(0, 0, 'Read'))
+                            try { $label += '  ' + $reader.ReadString() } finally { $reader.Dispose() }
+                        } finally { $map.Dispose() }
+                    } catch [IO.FileNotFoundException], [UnauthorizedAccessException] {
+                        # When directory metadata is unavailable, the URL still identifies the instance.
+                    }
+                    [pscustomobject]@{ id = $id; label = $label; port = $number }
+                }
+            }
+
+            function Start-Worker {
+                Add-Type -AssemblyName System.Web
+                $listener = [Net.HttpListener]::new()
+                $listener.Prefixes.Add($url)
+                $pipeName = $prefix + $Port + '-' + [Guid]::NewGuid().ToString('N')
+                $pipe = $null
+                $map = $null
+                try {
+                    $acl = [IO.Pipes.PipeSecurity]::new()
+                    $acl.SetAccessRuleProtection($true, $false)
+                    $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($sid, 'FullControl', 'Allow'))
+                    try { $listener.Start() } catch [Net.HttpListenerException] {
+                        if ($_.Exception.NativeErrorCode -eq 5) {
+                            throw "Windows denied access to $url. Start from an elevated PowerShell or ask an administrator to reserve this URL for your account."
+                        }
+                        throw
+                    }
+                    $root = $env:HTTP_FILE_SERVER_ROOT
+                    $size = 5 + [Text.Encoding]::UTF8.GetByteCount($root)
+                    $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew(('Local\' + $pipeName), $size)
+                    $writer = [IO.BinaryWriter]::new($map.CreateViewStream())
+                    try { $writer.Write([string]$root) } finally { $writer.Dispose() }
+                    $pipe = [IO.Pipes.NamedPipeServerStream]::new($pipeName, 'InOut', 1, 'Byte',
+                        'Asynchronous', 256, 256, $acl)
+                    $stopTask = $pipe.WaitForConnectionAsync()
+                    [Console]::WriteLine('READY')
+                    while (!$stopTask.IsCompleted) {
+                        $request = $listener.GetContextAsync()
+                        if ([Threading.Tasks.Task]::WaitAny(@($stopTask, $request)) -eq 0) { break }
+                        $context = $request.GetAwaiter().GetResult()
+                        try { Write-FileResponse $context $env:HTTP_FILE_SERVER_ROOT $stopTask }
+                        catch { $context.Response.Abort() }
+                    }
+                    $listener.Close()
+                    $pipe.WriteByte(1)
+                } finally {
+                    $listener.Close()
+                    if ($pipe) { $pipe.Dispose() }
+                    if ($map) { $map.Dispose() }
+                }
+            }
+
+            try {
+                $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+                $prefix = 'http-file-server-v1-' + $sid.Value + '-'
+                $filterPort = $PSBoundParameters.ContainsKey('Port')
+                $url = "http://127.0.0.1:$Port/"
+                switch ($Action) {
+                    '_serve' { Start-Worker }
+                    'start' {
+                        $root = Get-Item -LiteralPath $Directory
+                        if ($root -isnot [IO.DirectoryInfo]) { throw 'Expected a directory.' }
+                        $info = [Diagnostics.ProcessStartInfo]::new()
+                        $info.FileName = Join-Path $PSHOME 'powershell.exe'
+                        $info.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" _serve -Port ' + $Port
+                        $info.UseShellExecute = $false
+                        $info.CreateNoWindow = $true
+                        $info.RedirectStandardOutput = $true
+                        $info.RedirectStandardError = $true
+                        $info.RedirectStandardInput = $true
+                        $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+                        $info.EnvironmentVariables['HTTP_FILE_SERVER_ROOT'] = $root.FullName
+                        $child = [Diagnostics.Process]::Start($info)
+                        try {
+                            $ready = $child.StandardOutput.ReadLineAsync()
+                            if (!$ready.Wait(15000)) { $child.Kill(); throw 'Server startup timed out.' }
+                            if ($ready.Result -ne 'READY') {
+                                $reason = $ready.Result
+                                if (!$reason) { $reason = $child.StandardError.ReadToEnd() }
+                                throw "Could not start HTTP server. $reason"
+                            }
+                        } finally { $child.Dispose() }
+                        Write-Output "$url  $($root.FullName)"
+                    }
+                    { $_ -in @('discover','status','stop') } {
+                        # Listing pipe names leaves the dedicated shutdown connections untouched.
+                        $items = @(Get-RunningServers | Sort-Object port)
+                        if ($Action -eq 'discover') {
+                            Write-Output (ConvertTo-Json -InputObject $items -Compress)
+                            return
+                        }
+                        if ($Instance) {
+                            $items = @($items | Where-Object { $_.id -eq $Instance })
+                            if (!$items.Count) { Write-Output 'Selected HTTP server is no longer running'; return }
+                        }
+                        if (!$items.Count) {
+                            if ($filterPort) { Write-Output "No managed HTTP server on port $Port" }
+                            else { Write-Output 'No managed HTTP server' }
+                            return
+                        }
+                        if ($Action -eq 'status') {
+                            foreach ($item in $items) { Write-Output "Running: $($item.label)" }
+                            return
+                        }
+                        $index = 0
+                        if ($items.Count -gt 1) {
+                            for ($i = 0; $i -lt $items.Count; $i++) {
+                                Write-Host ('{0}. {1}' -f ($i + 1), $items[$i].label)
+                            }
+                            $choice = Read-Host 'Select a server by number'
+                            if (![int]::TryParse($choice, [ref]$index) -or $index -lt 1 -or $index -gt $items.Count) {
+                                throw 'Invalid selection.'
+                            }
+                            $index--
+                        }
+                        $chosen = $items[$index]
+                        $pipeName = $prefix + $chosen.id
+                        $client = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, 'InOut', 'Asynchronous')
+                        try {
+                            try { $client.Connect(1000) }
+                            catch [TimeoutException] { throw 'Selected server is no longer available.' }
+                            $reply = New-Object byte[] 1
+                            $read = $client.ReadAsync($reply, 0, 1)
+                            if (!$read.Wait(5000) -or $read.Result -ne 1 -or $reply[0] -ne 1) {
+                                throw 'Server did not confirm shutdown.'
+                            }
+                            Write-Output "Stopped: $($chosen.label)"
+                        } finally { $client.Dispose() }
+                    }
+                    default { throw 'Expected start, stop or status. Use -h for help.' }
+                }
+            } catch {
+                if ($Action -eq '_serve') { [Console]::WriteLine($_.Exception.GetBaseException().Message) }
+                else { [Console]::Error.WriteLine($_.Exception.Message) }
+                exit 1
+            }
+          linux: |
+            #!/usr/bin/env python3
+            """Start, stop or check a local static file server on Linux."""
+            import argparse
+            import functools
+            import json
+            import os
+            from pathlib import Path
+            import re
+            import socket
+            import stat
+            import subprocess
+            import sys
+            import threading
+            import uuid
+            from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+
+            class LocalHTTPServer(ThreadingHTTPServer):
+                # 每个端口只允许一个实例占有，关闭时才能可靠定位它的控制套接字。
+                allow_reuse_port = False
+
+
+            class FileHandler(SimpleHTTPRequestHandler):
+                def send_head(self):
+                    # 标准处理器会跟随符号链接，包含目录中自动选择的首页。
+                    path = Path(self.translate_path(self.path))
+                    try:
+                        targets = [path]
+                        if path.is_dir():
+                            targets.extend(path / name for name in ("index.html", "index.htm"))
+                        for target in targets:
+                            target.resolve().relative_to(self.directory)
+                            if target.exists() and not (target.is_file() or target.is_dir()):
+                                raise ValueError("special file")
+                    except (ValueError, OSError, RuntimeError):
+                        self.send_error(403)
+                        return None
+                    return super().send_head()
+
+
+            FINGERPRINT = "http-file-server-v1"
+
+
+            def control_directory(*, create=False):
+                # 短路径避免 Unix 套接字路径长度限制，各用户拥有各自的控制目录。
+                base = Path("/tmp") / ("{}-{}".format(FINGERPRINT, os.getuid()))
+                if create:
+                    base.mkdir(mode=0o700, exist_ok=True)
+                info = base.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise OSError("Unsafe control directory: " + str(base))
+                return base
+
+
+            def serve(port, directory):
+                base = control_directory(create=True)
+                instance = "{}-{}".format(port, uuid.uuid4().hex)
+                address = str(base / (instance + ".sock"))
+                handler = functools.partial(FileHandler, directory=str(directory))
+                with LocalHTTPServer(("127.0.0.1", port), handler) as http:
+                    with socket.socket(socket.AF_UNIX) as control:
+                        # 先成功占有端口，才可清理上次异常退出留下的控制套接字。
+                        for stale in base.glob("{}-*.sock".format(port)):
+                            if stale.is_socket():
+                                stale.unlink()
+                        control.bind(address)
+                        try:
+                            control.listen()
+                            threading.Thread(target=http.serve_forever, daemon=True).start()
+                            print("READY", flush=True)
+                            sys.stdout.close()
+                            while True:
+                                client, _ = control.accept()
+                                with client:
+                                    client.settimeout(3)
+                                    try:
+                                        with client.makefile("rb") as request:
+                                            command = request.readline(16)
+                                            if command == b"status\n":
+                                                label = "http://127.0.0.1:{}/  {}".format(port, directory)
+                                                record = {"id": instance, "label": label}
+                                                client.sendall(json.dumps(record).encode("ascii") + b"\n")
+                                                continue
+                                            if command != b"stop\n":
+                                                continue
+                                    except OSError:
+                                        continue
+                                    os.unlink(address)
+                                    http.shutdown()
+                                    http.server_close()
+                                    client.sendall(b"STOPPED\n")
+                                    return
+                        finally:
+                            # 正常停止已释放端口，不能再删除刚刚重启的新实例的套接字。
+                            if http.fileno() != -1 and os.path.lexists(address):
+                                os.unlink(address)
+
+
+            def control_request(endpoint, command):
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(5)
+                    try:
+                        client.connect(str(endpoint))
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        return None
+                    client.sendall(command + b"\n")
+                    with client.makefile("rb") as reply:
+                        return reply.readline(65536)
+
+
+            def discover(port=None):
+                try:
+                    base = control_directory()
+                except FileNotFoundError:
+                    return []
+                instances = []
+                for endpoint in base.glob("*.sock"):
+                    match = re.fullmatch(r"([1-9][0-9]{0,4})-[0-9a-f]{32}", endpoint.stem)
+                    if not match or not endpoint.is_socket():
+                        continue
+                    candidate = int(match[1])
+                    if candidate > 65535 or (port is not None and candidate != port):
+                        continue
+                    try:
+                        reply = control_request(endpoint, b"status")
+                    except (BrokenPipeError, ConnectionResetError):
+                        # 枚举后实例可能已被另一个管理进程关闭。
+                        continue
+                    if reply:
+                        record = json.loads(reply)
+                        if record["id"] == endpoint.stem:
+                            instances.append(record)
+                return sorted(instances, key=lambda item: int(item["id"].split("-")[0]))
+
+
+            def main():
+                parser = argparse.ArgumentParser(description=__doc__)
+                parser.add_argument("action", choices=("start", "stop", "status", "discover"))
+                parser.add_argument("--port", type=int, help="start port (default: 8080), or optional filter")
+                parser.add_argument("--instance", help=argparse.SUPPRESS)
+                parser.add_argument("--directory", help="folder to serve (required for start)")
+                args = parser.parse_args()
+                if args.port is not None and not 1 <= args.port <= 65535:
+                    parser.error("port must be between 1 and 65535")
+                if args.action != "start":
+                    instances = discover(args.port)
+                    if args.action == "discover":
+                        print(json.dumps(instances))
+                        return
+                    if args.instance:
+                        instances = [item for item in instances if item["id"] == args.instance]
+                        if not instances:
+                            print("Selected HTTP server is no longer running")
+                            return
+                    if not instances:
+                        print("No managed HTTP server" + (" on port " + str(args.port) if args.port else ""))
+                        return
+                    if args.action == "status":
+                        for item in instances:
+                            print("Running:", item["label"])
+                        return
+                    index = 0
+                    if len(instances) > 1:
+                        for number, item in enumerate(instances, 1):
+                            print("{}. {}".format(number, item["label"]), flush=True)
+                        try:
+                            index = int(input("Select a server by number: ")) - 1
+                        except (ValueError, EOFError):
+                            parser.error("select a server by its list number, or supply --port")
+                        if not 0 <= index < len(instances):
+                            parser.error("invalid selection")
+                    chosen = instances[index]
+                    reply = control_request(control_directory() / (chosen["id"] + ".sock"), b"stop")
+                    if reply != b"STOPPED\n":
+                        raise OSError("Selected server did not confirm shutdown")
+                    print("Stopped:", chosen["label"])
+                    return
+                if args.port is None:
+                    args.port = 8080
+                if not args.directory:
+                    parser.error("start requires --directory")
+                directory = Path(args.directory).expanduser().resolve(strict=True)
+                if not directory.is_dir():
+                    parser.error("expected a directory")
+                # 子进程使用独立会话，父进程等到实际监听成功才返回。
+                command = [sys.executable, os.path.abspath(__file__), "_serve", str(args.port), str(directory)]
+                child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                with child.stdout:
+                    result = child.stdout.readline().decode("utf-8").strip()
+                if result != "READY":
+                    child.wait()
+                    raise OSError(result or "Server exited during startup")
+                print("http://127.0.0.1:{}/  {}".format(args.port, directory))
+
+
+            if __name__ == "__main__":
+                if sys.argv[1:2] == ["_serve"]:
+                    try:
+                        serve(int(sys.argv[2]), Path(sys.argv[3]))
+                    except OSError as error:
+                        if not sys.stdout.closed:
+                            sys.stdout.buffer.write((str(error) + "\n").encode("utf-8"))
+                        sys.exit(1)
+                else:
+                    try:
+                        main()
+                    except (OSError, RuntimeError) as error:
+                        sys.exit(str(error))
+      - id: temp
+        use: createTempDirectory
+      - id: script
+        use: createFile
+        params:
+          path: {expr: 'pathJoin(steps.system.platform, steps.temp.path, if(steps.windows, "manage_http_server.ps1", "manage_http_server.py"))'}
+          content: {expr: 'steps.scripts[steps.system.platform]'}
+      - id: args
+        value:
+          windows:
+            start:
+              - -NoProfile
+              - -NonInteractive
+              - -ExecutionPolicy
+              - Bypass
+              - -File
+              - &script {expr: 'steps.script.path'}
+              - start
+              - -Port
+              - &target {expr: 'inputs.target'}
+              - -Directory
+              - &dir {expr: 'inputs.directory'}
+            stop: [-NoProfile, -NonInteractive, -ExecutionPolicy, Bypass, -File, *script, stop, -Instance, *target]
+            status: &query [-NoProfile, -NonInteractive, -ExecutionPolicy, Bypass, -File, *script, {expr: 'inputs.action'}]
+            discover: *query
+          linux:
+            start: [*script, start, --port, *target, --directory, *dir]
+            stop: [*script, stop, --instance, *target]
+            status: &queryLinux [*script, {expr: 'inputs.action'}]
+            discover: *queryLinux
+      - id: run
+        use: runCommand
+        params:
+          command: {expr: 'steps.runtime.path'}
+          args: {expr: 'steps.args[steps.system.platform][inputs.action]'}
+      - id: cleanup
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.temp.path'}
+          recursive: true
+      - id: failed
+        when: {expr: 'steps.run.exitCode != 0'}
+        finish:
+          result: failed
+          message: {expr: 'concat(steps.run.stderr, steps.run.stdout)'}
+      - id: done
+        when: {expr: 'inputs.action != "discover"'}
+        finish:
+          result: success
+          message: {expr: 'steps.run.stdout'}
+    outputs:
+      instances: {expr: 'parseJson(steps.run.stdout)'}
+
+functions:
+  - id: start
+    title: 开启 HTTP 服务
+    steps:
+      - id: settings
+        fields:
+          - key: directory
+            title: 共享文件夹
+            type: file
+            mode: directory
+            required: true
+          - key: port
+            title: 端口（1–65535）
+            type: input
+            value: "8080"
+            required: true
+      - id: manage
+        call: manage
+        params:
+          action: start
+          target: {expr: 'steps.settings.port'}
+          directory: {expr: 'steps.settings.directory'}
+
+  - id: stop
+    title: 关闭 HTTP 服务
+    steps:
+      - id: scan
+        call: manage
+        params:
+          action: discover
+          target: ""
+          directory: ""
+      - id: count
+        value: {expr: 'listLength(steps.scan.instances)'}
+      - id: empty
+        when: {expr: 'steps.count == 0'}
+        finish:
+          result: success
+          message: 当前用户没有运行中的 HTTP 文件服务。
+      - id: select
+        when: {expr: 'steps.count > 1'}
+        fields:
+          - key: instance
+            title: 选择要关闭的服务
+            type: select
+            required: true
+            options:
+              from: {expr: 'steps.scan.instances'}
+              labelKey: label
+              valueKey: id
+      - id: manage
+        call: manage
+        params:
+          action: stop
+          target: {expr: 'if(steps.count == 1, steps.scan.instances[0].id, steps.select.instance)'}
+          directory: ""
+
+  - id: status
+    title: 查看 HTTP 服务状态
+    steps:
+      - id: manage
+        call: manage
+        params:
+          action: status
+          target: ""
+          directory: ""
