@@ -1,0 +1,371 @@
+id: maven-env
+title: Maven 环境管理
+description: 按版本安装 Apache Maven，可选配置 MAVEN_HOME 和 PATH，查看当前版本或卸载指定版本。
+platforms: [windows, macos, linux]
+
+templates:
+  releaseList:
+    steps:
+      - id: metadata
+        use: httpRequest
+        params:
+          method: GET
+          url: https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml
+      - id: failed
+        when: {expr: 'steps.metadata.statusCode != 200'}
+        finish: {result: failed, message: 无法获取 Maven 官方版本列表。}
+      - id: doc
+        value: {expr: 'parseXml(steps.metadata.body).metadata'}
+      - id: versions
+        when:
+          expr: >-
+            typeOf(steps.doc) == "object" && typeOf(steps.doc.versioning) == "object"
+            && typeOf(steps.doc.versioning.versions) == "object"
+        value: {expr: 'steps.doc.versioning.versions.version'}
+      - id: releases  # 只列出三段数字的正式版，排除没有官方 SHA-512 的 3.5.3 以前版本
+        value:
+          expr: >-
+            filter(toArray(steps.versions), v,
+              typeOf(v) == "string" &&
+              regexExtract(v, "^[0-9]+[.][0-9]+[.][0-9]+$") == v &&
+              regexExtract(v, "^0*([0-2][.]|3[.]0*[0-4][.]|3[.]0*5[.]0*[0-2]$)") == null)
+      - id: empty
+        when: {expr: 'listLength(steps.releases) == 0'}
+        finish: {result: failed, message: 官方版本列表中没有可安装的 Maven 正式版。}
+    outputs:
+      versions: {expr: 'sort(steps.releases, "desc", "version")'}
+
+  changeEnv:
+    inputs: [scope, name, mode, value]
+    steps:
+      - id: before
+        use: getEnv
+        params: {scope: {expr: 'inputs.scope'}, name: {expr: 'inputs.name'}}
+      - id: write
+        use: setEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+          mode: {expr: 'inputs.mode'}
+          value: {expr: 'inputs.value'}
+      - id: restore
+        rollbackFor: write
+        use: setEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+          mode: {expr: 'if(steps.before.isExpanded, "setExpanded", "set")'}
+          value: {expr: 'steps.before.rawValue'}
+
+  mavenEnv:
+    inputs: [scope, platform, root, paths]
+    steps:
+      - id: home
+        use: getEnv
+        params: {scope: {expr: 'inputs.scope'}, name: MAVEN_HOME}
+      - id: path
+        use: getEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH}
+    outputs:
+      definesHome: {expr: 'steps.home.exists'}
+      matchesHome: {expr: 'pathEquals(inputs.platform, steps.home.value, inputs.root)'}
+      fixedBin: {expr: 'steps.path.exists && pathListContains(inputs.platform, steps.path.rawValue, inputs.paths.bin)'}
+      homeBin: {expr: 'steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, inputs.paths.reference)'}
+      alternateBin: {expr: 'steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, inputs.paths.alternate)'}
+
+functions:
+  - id: install
+    title: 安装 Apache Maven
+    steps:
+      - id: system
+        use: getSystemInfo
+      - id: javaHome
+        use: getEnv
+        params: {scope: run, name: JAVA_HOME}
+      - id: java  # 与 Maven 启动器一致，已指定 JAVA_HOME 时优先使用它。
+        use: commandExists
+        params:
+          command:
+            expr: >-
+              if(coalesce(steps.javaHome.value, "") == "", executableName(steps.system.platform, "java"),
+                pathJoin(steps.system.platform, steps.javaHome.value, "bin", executableName(steps.system.platform, "java")))
+      - id: missingJava
+        when: {expr: '!steps.java.exists'}
+        finish:
+          result: failed
+          message: {expr: 'if(coalesce(steps.javaHome.value, "") == "", "未找到 Java。请先安装 JDK，并设置 JAVA_HOME 或将 java 加入 PATH。", "JAVA_HOME 中找不到 java，请先修正 JAVA_HOME。")'}
+      - id: javaVersion
+        use: runCommand
+        params: {command: {expr: 'steps.java.path'}, args: ["-version"]}
+      - id: brokenJava
+        when: {expr: 'steps.javaVersion.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("java -version 执行失败，请先修复 Java 环境。", steps.javaVersion.stderr)'}}
+
+      - id: releases
+        call: releaseList
+      - id: pick
+        fields:
+          - key: version
+            title: Maven 版本
+            type: select
+            required: true
+            default: {expr: 'steps.releases.versions[0]'}
+            options:
+              from: {expr: 'steps.releases.versions'}
+          - key: root
+            title: 安装父目录（每个版本使用独立子目录）
+            type: file
+            mode: directory
+            required: true
+      - id: scope
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: envAccess
+        use: checkEnvAccess
+        params: {scope: {expr: 'steps.scope'}}
+      - id: envForm
+        when: {expr: 'steps.envAccess.readable && steps.envAccess.writable'}
+        fields:
+          - key: writeEnv
+            title: {expr: 'if(steps.system.isAdmin, "设置系统级 MAVEN_HOME 和 PATH", "设置当前用户的 MAVEN_HOME 和 PATH")'}
+            type: bool
+            default: false
+      - id: forAll
+        value: {expr: 'steps.system.isAdmin && steps.envForm.writeEnv == true'}
+      - id: access
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.pick.root'}
+          traverseFor: {expr: 'if(steps.forAll, "allUsers", "currentUser")'}
+      - id: denied
+        when: {expr: 'steps.access.canCreateDirectory != true || (steps.forAll && steps.access.canTraverse == false)'}
+        finish:
+          result: failed
+          message: {expr: 'if(steps.access.canCreateDirectory != true, "无法在所选位置创建 Maven 子目录。", "普通用户无法进入所选位置，请选择共享安装目录。")'}
+
+      - id: directory
+        value: {expr: 'concat("apache-maven-", steps.pick.version)'}
+      - id: filename
+        value: {expr: 'concat(steps.directory, if(steps.system.platform == "windows", "-bin.zip", "-bin.tar.gz"))'}
+      - id: releaseUrl
+        value:
+          expr: >-
+            concat("https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/",
+              steps.pick.version, "/", steps.filename)
+      - id: checksum
+        use: httpRequest
+        params: {method: GET, url: {expr: 'concat(steps.releaseUrl, ".sha512")'}}
+      - id: archivedChecksum  # 早期发行版仅在 Apache 归档站提供 SHA-512。
+        when: {expr: 'steps.checksum.statusCode == 404'}
+        use: httpRequest
+        params:
+          method: GET
+          url:
+            expr: >-
+              concat("https://archive.apache.org/dist/maven/maven-", regexExtract(steps.pick.version, "^[0-9]+"),
+                "/", steps.pick.version, "/binaries/", steps.filename, ".sha512")
+      - id: manifest
+        value: {expr: 'coalesce(steps.archivedChecksum, steps.checksum)'}
+      - id: expected
+        value: {expr: 'if(steps.manifest.statusCode == 200, regexExtract(decodeText(steps.manifest.body, "utf-8"), "^[[:space:]]*([[:xdigit:]]{128})[[:space:]]*$", 1), null)'}
+      - id: missingChecksum
+        when: {expr: 'steps.expected == null'}
+        finish: {result: failed, message: 无法获取所选 Maven 安装包的官方 SHA-512 校验值。}
+      - id: work
+        use: createTempDirectory
+        params: {parent: {expr: 'steps.pick.root'}}
+      - id: undoWork
+        rollbackFor: work
+        use: deleteDirectory
+        params: {path: {expr: 'steps.work.path'}, recursive: true}
+      - id: archive
+        use: downloadFile
+        params:
+          url: {expr: 'steps.releaseUrl'}
+          name: {expr: 'steps.filename'}
+          destination: {expr: 'steps.work.path'}
+          sha512: {expr: 'steps.expected'}
+      - id: unpack
+        use: extractArchive
+        params:
+          path: {expr: 'steps.archive.path'}
+          destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "maven")'}
+          stripRoot: true
+      - id: bin
+        value: {expr: 'pathJoin(steps.system.platform, steps.unpack.path, "bin")'}
+      - id: launcher
+        value: {expr: 'if(steps.system.platform == "windows", "mvn.cmd", "mvn")'}
+      - id: verify  # 用包内启动器确认当前 Java 能运行所选 Maven。
+        use: runCommand
+        params:
+          cwd: {expr: 'steps.bin'}
+          command: {expr: 'pathJoin(steps.system.platform, steps.bin, steps.launcher)'}
+          args: ["-v"]
+      - id: wrongVersion
+        when: {expr: 'steps.verify.exitCode != 0 || regexExtract(steps.verify.stdout, "Apache Maven ([0-9A-Za-z.-]+)", 1) != steps.pick.version'}
+        finish: {result: failed, message: {expr: 'concat("所选 Maven 未通过 mvn -v 验证，请检查 Java 版本。", steps.verify.stderr, steps.verify.stdout)'}}
+      - id: installed
+        use: moveDirectory
+        params:
+          source: {expr: 'steps.unpack.path'}
+          destination: {expr: 'pathJoin(steps.system.platform, steps.pick.root, steps.directory)'}
+      - id: undoInstall
+        rollbackFor: installed
+        use: deleteDirectory
+        params: {path: {expr: 'steps.installed.path'}, recursive: true}
+      - id: onlyInstall
+        when: {expr: 'steps.envForm.writeEnv != true'}
+        finish:
+          result: success
+          message: {expr: 'concat("已安装 Maven：", steps.installed.path, if(steps.envAccess.readable && steps.envAccess.writable, "", "。权限不足，已跳过环境变量设置。"))'}
+      - id: share
+        when: {expr: 'steps.forAll'}
+        use: grantPathAccess
+        params: {path: {expr: 'steps.installed.path'}, to: allUsers, access: readExecute, recursive: true}
+      - id: home
+        call: changeEnv
+        params: {scope: {expr: 'steps.scope'}, name: MAVEN_HOME, mode: set, value: {expr: 'steps.installed.path'}}
+      - id: path
+        use: getEnv
+        params: {scope: {expr: 'steps.scope'}, name: PATH}
+      - id: initPath  # Unix 首次声明本范围的 PATH 时，保留继承的命令目录。
+        when: {expr: '!steps.path.exists'}
+        call: changeEnv
+        params:
+          scope: {expr: 'steps.scope'}
+          name: PATH
+          mode: setExpanded
+          value: {expr: 'if(steps.system.platform == "windows", "", "${PATH}")'}
+      - id: prepend  # 沿用现有 PATH 类型，字面量 PATH 使用实际 bin 路径。
+        call: changeEnv
+        params:
+          scope: {expr: 'steps.scope'}
+          name: PATH
+          mode: prepend
+          value:
+            expr: >-
+              pathJoin(steps.system.platform, if(!steps.path.exists || steps.path.isExpanded,
+                if(steps.system.platform == "windows", "%MAVEN_HOME%", "${MAVEN_HOME}"), steps.installed.path), "bin")
+      - id: active
+        use: commandExists
+        params: {command: mvn}
+      - id: wrongPath
+        when: {expr: '!pathEquals(steps.system.platform, steps.active.path, pathJoin(steps.system.platform, steps.installed.path, "bin", steps.launcher))'}
+        finish: {result: failed, message: 当前 PATH 中的 Maven 未指向所选版本。}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已安装 Maven 并设置 MAVEN_HOME 和 PATH：", steps.installed.path)'}}
+
+  - id: current
+    title: 查看当前 Maven 版本
+    steps:
+      - id: mvn
+        use: commandExists
+        params: {command: mvn}
+      - id: missing
+        when: {expr: '!steps.mvn.exists'}
+        finish: {result: success, message: 当前 PATH 中找不到 mvn。}
+      - id: version
+        use: runCommand
+        params: {command: {expr: 'steps.mvn.path'}, args: ["-v"]}
+      - id: failed
+        when: {expr: 'steps.version.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("mvn -v 执行失败。\n", steps.version.stderr, steps.version.stdout)'}}
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat("Maven 版本：", coalesce(regexExtract(steps.version.stdout, "Apache Maven ([0-9A-Za-z.+-]+)", 1), "未识别"),
+                "\n执行路径：", steps.mvn.path)
+
+  - id: uninstall
+    title: 卸载指定 Maven
+    steps:
+      - id: system
+        use: getSystemInfo
+      - id: pick
+        fields:
+          - key: root
+            title: 要完整删除的 Maven 版本目录（apache-maven-版本号，含目录内的配置）
+            type: file
+            mode: directory
+            required: true
+      - id: name
+        value: {expr: 'fileName(steps.system.platform, steps.pick.root)'}
+      - id: version
+        value: {expr: 'regexExtract(steps.name, "[0-9]+[.][0-9]+[.][0-9]+$")'}
+      - id: invalidRoot
+        when: {expr: 'steps.version == null || !pathEquals(steps.system.platform, steps.name, concat("apache-maven-", steps.version))'}
+        finish: {result: failed, message: 请选择单个 apache-maven-版本号 目录。}
+      - id: paths
+        value:
+          bin: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "bin")'}
+          reference: {expr: 'pathJoin(steps.system.platform, if(steps.system.platform == "windows", "%MAVEN_HOME%", "${MAVEN_HOME}"), "bin")'}
+          alternate: {expr: 'if(steps.system.platform == "windows", "%MAVEN_HOME%/bin", "$MAVEN_HOME/bin")'}
+      - id: launcher
+        use: commandExists
+        params: {command: {expr: 'pathJoin(steps.system.platform, steps.paths.bin, if(steps.system.platform == "windows", "mvn.cmd", "mvn"))'}}
+      - id: missingLauncher
+        when: {expr: '!steps.launcher.exists'}
+        finish: {result: failed, message: 所选目录缺少 Maven 启动器。}
+      - id: lib  # 用核心 JAR 核对目录版本，卸载时无需启动 Java。
+        use: listDirectory
+        params: {path: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "lib")'}}
+      - id: missingCore
+        when: {expr: 'listLength(filter(steps.lib.entries, jar, jar.type == "file" && jar.name == concat("maven-core-", steps.version, ".jar"))) == 0'}
+        finish: {result: failed, message: 所选目录缺少与版本号匹配的 Maven 核心 JAR。}
+      - id: access
+        use: checkPathAccess
+        params: {path: {expr: 'steps.pick.root'}, recursive: true}
+      - id: denied
+        when: {expr: 'steps.access.canDelete != true'}
+        finish: {result: failed, message: 权限不足，无法完整删除所选 Maven 目录。}
+      - id: scope
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: local
+        call: mavenEnv
+        params: {scope: {expr: 'steps.scope'}, platform: {expr: 'steps.system.platform'}, root: {expr: 'steps.pick.root'}, paths: {expr: 'steps.paths'}}
+      - id: other
+        call: mavenEnv
+        params:
+          scope: {expr: 'if(steps.system.isAdmin, "user", "system")'}
+          platform: {expr: 'steps.system.platform'}
+          root: {expr: 'steps.pick.root'}
+          paths: {expr: 'steps.paths'}
+      - id: inUse
+        when:
+          expr: >-
+            steps.other.matchesHome || steps.other.fixedBin ||
+            (steps.local.matchesHome && !steps.other.definesHome && (steps.other.homeBin || steps.other.alternateBin))
+        finish: {result: failed, message: {expr: 'if(steps.system.isAdmin, "当前账号的用户级配置仍引用此 Maven，请先调整该配置。", "系统级配置仍引用此 Maven，请先调整该配置。")'}}
+      - id: work
+        use: createTempDirectory
+        params: {parent: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "..")'}}
+      - id: undoWork
+        rollbackFor: work
+        use: deleteDirectory
+        params: {path: {expr: 'steps.work.path'}}
+      - id: retire  # 先移入同一文件系统的临时目录，配置清理成功后由运行时删除。
+        use: moveDirectory
+        params: {source: {expr: 'steps.pick.root'}, destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, steps.name)'}}
+      - id: restore
+        rollbackFor: retire
+        use: moveDirectory
+        params: {source: {expr: 'steps.retire.path'}, destination: {expr: 'steps.pick.root'}}
+      - id: removeFixed
+        when: {expr: 'steps.local.fixedBin'}
+        call: changeEnv
+        params: {scope: {expr: 'steps.scope'}, name: PATH, mode: remove, value: {expr: 'steps.paths.bin'}}
+      - id: removeReference
+        when: {expr: 'steps.local.matchesHome && steps.local.homeBin'}
+        call: changeEnv
+        params: {scope: {expr: 'steps.scope'}, name: PATH, mode: remove, value: {expr: 'steps.paths.reference'}}
+      - id: removeAlternate
+        when: {expr: 'steps.local.matchesHome && steps.local.alternateBin'}
+        call: changeEnv
+        params: {scope: {expr: 'steps.scope'}, name: PATH, mode: remove, value: {expr: 'steps.paths.alternate'}}
+      - id: clearHome
+        when: {expr: 'steps.local.matchesHome'}
+        call: changeEnv
+        params: {scope: {expr: 'steps.scope'}, name: MAVEN_HOME, mode: set, value: null}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已卸载 Maven ", steps.version, "：", steps.pick.root)'}}
