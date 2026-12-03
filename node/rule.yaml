@@ -1,0 +1,777 @@
+id: node-env
+title: Node.js 环境管理
+description: 并排安装官方 Node.js 和随附的 npm，查看、切换或卸载指定版本。
+platforms: [windows, macos, linux]
+
+templates:
+  nodePaths:
+    inputs: [platform, home]
+    steps:
+      - id: bin  # Windows 在根目录，Unix 在 bin 目录
+        value: {expr: 'if(inputs.platform == "windows", inputs.home, pathJoin(inputs.platform, inputs.home, "bin"))'}
+      - id: npmDir  # 定位这套 Node 随附的 npm
+        value: {expr: 'pathJoin(inputs.platform, inputs.home, if(inputs.platform == "windows", "node_modules/npm", "lib/node_modules/npm"))'}
+    outputs:
+      bin: {expr: 'steps.bin'}
+      node: {expr: 'pathJoin(inputs.platform, steps.bin, executableName(inputs.platform, "node"))'}
+      npm: {expr: 'pathJoin(inputs.platform, steps.bin, if(inputs.platform == "windows", "npm.cmd", "npm"))'}
+      cli: {expr: 'pathJoin(inputs.platform, steps.npmDir, "bin", "npm-cli.js")'}
+      manifest: {expr: 'pathJoin(inputs.platform, steps.npmDir, "package.json")'}
+      reference: {expr: 'if(inputs.platform == "windows", "%NODE_HOME%", "${NODE_HOME}/bin")'}
+
+  verifyNode:
+    inputs: [platform, home]
+    steps:
+      - id: paths  # 定位所选目录里的 node 和 npm
+        call: nodePaths
+        params:
+          platform: {expr: 'inputs.platform'}
+          home: {expr: 'inputs.home'}
+      - id: node  # 检查 Node 可执行文件
+        use: commandExists
+        params:
+          command: {expr: 'steps.paths.node'}
+      - id: npm  # 检查 npm 启动器
+        use: commandExists
+        params:
+          command: {expr: 'steps.paths.npm'}
+      - id: missing  # 排除不完整的发行包
+        when: {expr: '!steps.node.exists || !steps.npm.exists'}
+        finish:
+          result: failed
+          message: 所选目录缺少 node 或 npm 启动器。
+      - id: nodeVersion  # 运行所选 Node
+        use: runCommand
+        params:
+          command: {expr: 'steps.paths.node'}
+          args: ["--version"]
+      - id: npmVersion  # 用同一套 Node 执行随附的 npm
+        when: {expr: 'steps.nodeVersion.exitCode == 0'}
+        use: runCommand
+        params:
+          command: {expr: 'steps.paths.node'}
+          args:
+            - {expr: 'steps.paths.cli'}
+            - "--version"
+      - id: versions  # 从输出提取两个版本号
+        value:
+          node: {expr: 'regexExtract(steps.nodeVersion.stdout, "^v[0-9]+[.][0-9]+[.][0-9]+[0-9A-Za-z.+-]*")'}
+          npm: {expr: 'regexExtract(coalesce(steps.npmVersion.stdout, ""), "^[0-9]+[.][0-9]+[.][0-9]+[0-9A-Za-z.+-]*")'}
+      - id: invalid  # 两个程序都须能在本机运行
+        when: {expr: 'steps.nodeVersion.exitCode != 0 || steps.npmVersion.exitCode != 0 || steps.versions.node == null || steps.versions.npm == null'}
+        finish:
+          result: failed
+          message: {expr: 'concat("所选 Node.js 或 npm 无法正常运行。", steps.nodeVersion.stderr, coalesce(steps.npmVersion.stderr, ""))'}
+    outputs:
+      version: {expr: 'steps.versions.node'}
+      npmVersion: {expr: 'steps.versions.npm'}
+      node: {expr: 'steps.paths.node'}
+      npm: {expr: 'steps.paths.npm'}
+      cli: {expr: 'steps.paths.cli'}
+
+  getNpmConfig:
+    inputs: [command, cwd, key]
+    steps:
+      - id: read  # 从用户目录读取 npm 实际生效的配置值
+        use: runCommand
+        params:
+          command: {expr: 'inputs.command'}
+          cwd: {expr: 'inputs.cwd'}
+          args: [config, get, {expr: 'inputs.key'}]
+    outputs:
+      value: {expr: 'if(steps.read.exitCode == 0, regexExtract(steps.read.stdout, "[^\r\n]+"), null)'}
+
+  setNpmConfig:
+    inputs: [key, value]
+    steps:
+      - id: system  # 定位当前用户和平台
+        use: getSystemInfo
+      - id: command  # Windows 用 node 直接传递用户填写的路径和 registry
+        use: commandExists
+        params:
+          command: {expr: 'if(steps.system.platform == "windows", "node.exe", "npm")'}
+      - id: missing  # 提示先启用带 npm 的 Node.js
+        when: {expr: '!steps.command.exists'}
+        finish:
+          result: failed
+          message: 请先启用已安装 npm 的 Node.js 版本。
+      - id: entry  # Windows 使用随附的 npm-cli.js 和 npm set 简写
+        value: {expr: 'if(steps.system.platform == "windows", pathJoin("windows", steps.command.path, "..", "node_modules", "npm", "bin", "npm-cli.js"), "config")'}
+      - id: write  # 每次写入当前用户的一个 npm 配置项
+        use: runCommand
+        params:
+          command: {expr: 'steps.command.path'}
+          cwd: {expr: 'steps.system.userHome'}
+          args:
+            - {expr: 'steps.entry'}
+            - set
+            - --no-global
+            - --location=user
+            - {expr: 'inputs.key'}
+            - {expr: 'inputs.value'}
+      - id: failed  # 指明写入失败的配置项
+        when: {expr: 'steps.write.exitCode != 0'}
+        finish:
+          result: failed
+          message: {expr: 'concat("无法设置 npm ", inputs.key, "：", steps.write.stderr)'}
+    outputs:
+      platform: {expr: 'steps.system.platform'}
+
+  changeEnv:
+    inputs: [scope, name, mode, value]
+    steps:
+      - id: before  # 保存原文和类型以便回滚
+        use: getEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+      - id: write  # 只改指定范围的变量
+        use: setEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+          mode: {expr: 'inputs.mode'}
+          value: {expr: 'inputs.value'}
+      - id: undo  # 失败时还原此次写入
+        rollbackFor: write
+        use: setEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+          mode: {expr: 'if(steps.before.isExpanded, "setExpanded", "set")'}
+          value: {expr: 'steps.before.rawValue'}
+
+  cleanNode:
+    inputs: [scope, platform, home]
+    steps:
+      - id: paths  # 取得目标版本的命令目录
+        call: nodePaths
+        params:
+          platform: {expr: 'inputs.platform'}
+          home: {expr: 'inputs.home'}
+      - id: current  # 核对这个范围的 NODE_HOME
+        use: getEnv
+        params:
+          name: NODE_HOME
+          scope: {expr: 'inputs.scope'}
+      - id: matches  # 比较规范化后的根目录
+        value: {expr: 'pathEquals(inputs.platform, steps.current.value, inputs.home)'}
+      - id: path  # 仅读取本范围的 PATH 定义
+        use: getEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+      - id: fixed  # 清理直接写入的目标 bin 目录
+        when: {expr: 'steps.path.exists && pathListContains(inputs.platform, steps.path.rawValue, steps.paths.bin)'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: remove
+          value: {expr: 'steps.paths.bin'}
+      - id: reference  # NODE_HOME 匹配时清除它的 PATH 引用
+        when:
+          expr: >-
+            steps.matches && steps.path.isExpanded &&
+            pathListContains(inputs.platform, steps.path.rawValue, steps.paths.reference)
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: remove
+          value: {expr: 'steps.paths.reference'}
+      - id: shortReference  # Unix 也支持不带花括号的变量引用
+        when:
+          expr: >-
+            inputs.platform != "windows" && steps.matches && steps.path.isExpanded &&
+            pathListContains(inputs.platform, steps.path.rawValue, "$NODE_HOME/bin")
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: remove
+          value: '$NODE_HOME/bin'
+      - id: home  # 仅清除指向目标版本的 NODE_HOME
+        when: {expr: 'steps.matches'}
+        call: changeEnv
+        params:
+          name: NODE_HOME
+          scope: {expr: 'inputs.scope'}
+          mode: set
+          value: null
+
+  activateNode:
+    inputs: [scope, platform, home]
+    steps:
+      - id: paths  # 取得当前平台应使用的命令目录
+        call: nodePaths
+        params:
+          platform: {expr: 'inputs.platform'}
+          home: {expr: 'inputs.home'}
+      - id: home  # 本范围使用所选版本
+        call: changeEnv
+        params:
+          name: NODE_HOME
+          scope: {expr: 'inputs.scope'}
+          mode: set
+          value: {expr: 'inputs.home'}
+      - id: path  # 判断原 PATH 是否支持变量展开
+        use: getEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+      - id: literalReference  # 保留原本用作目录名的变量标记
+        value:
+          expr: >-
+            steps.path.exists && !steps.path.isExpanded &&
+            regexExtract(steps.path.rawValue, if(inputs.platform == "windows", "%[^%=]+%", "[$]([A-Za-z_][A-Za-z_0-9]*|[{][A-Za-z_][A-Za-z_0-9]*[}])")) != null
+      - id: prepare  # 可安全展开时启用引用，Unix 保留继承的 PATH
+        when: {expr: '!steps.path.isExpanded && !steps.literalReference'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: setExpanded
+          value: {expr: 'if(steps.path.exists, steps.path.rawValue, if(inputs.platform == "windows", "", "${PATH}"))'}
+      - id: prepend  # 将 Node 命令目录放到 PATH 首位
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: prepend
+          value: {expr: 'if(steps.literalReference, steps.paths.bin, steps.paths.reference)'}
+      - id: node  # 检查 PATH 中实际使用的 node
+        use: commandExists
+        params:
+          command: {expr: 'executableName(inputs.platform, "node")'}
+      - id: npm  # 检查 PATH 中实际使用的 npm 启动器
+        use: commandExists
+        params:
+          command: npm
+      - id: wrongPath  # 命令未指向所选版本就回滚
+        when:
+          expr: >-
+            !pathEquals(inputs.platform, steps.node.path, steps.paths.node) ||
+            !pathEquals(inputs.platform, steps.npm.path, steps.paths.npm)
+        finish:
+          result: failed
+          message: 当前 PATH 中的 node 或 npm 未指向所选版本。
+
+  switchNode:
+    inputs: [scope, platform, home]
+    steps:
+      - id: previous  # 读取本范围原有的 Node 根目录
+        use: getEnv
+        params:
+          name: NODE_HOME
+          scope: {expr: 'inputs.scope'}
+      - id: clean  # 清理旧版本的环境变量
+        when: {expr: 'coalesce(steps.previous.value, "") != ""'}
+        call: cleanNode
+        params:
+          home: {expr: 'steps.previous.value'}
+          scope: {expr: 'inputs.scope'}
+          platform: {expr: 'inputs.platform'}
+      - id: activate  # 写入并验证新版本的环境变量
+        call: activateNode
+        params:
+          home: {expr: 'inputs.home'}
+          scope: {expr: 'inputs.scope'}
+          platform: {expr: 'inputs.platform'}
+
+functions:
+  - id: install
+    title: 安装 Node.js
+    steps:
+      - id: system  # 读取本机平台、架构和运行身份
+        use: getSystemInfo
+      - id: index  # 查询 Node.js 官方版本列表
+        use: httpRequest
+        params:
+          method: GET
+          url: https://nodejs.org/dist/index.json
+      - id: indexFailed  # 版本索引不可用时停止
+        when: {expr: 'steps.index.statusCode != 200'}
+        finish:
+          result: failed
+          message: 无法获取 Node.js 官方版本列表。
+      - id: releases  # 读取可选版本
+        value: {expr: 'parseJson(steps.index.body)'}
+      - id: pick  # 选择版本和安装父目录
+        fields:
+          - key: version
+            title: Node.js 版本
+            type: select
+            required: true
+            options:
+              from: {expr: 'steps.releases'}
+              labelKey: version
+              valueKey: version
+          - key: root
+            title: 安装父目录（每个版本使用独立子目录）
+            type: file
+            mode: directory
+            required: true
+      - id: invalidVersion  # 确认版本号可用作目录名
+        when: {expr: 'regexExtract(steps.pick.version, "^v[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$") != steps.pick.version'}
+        finish:
+          result: failed
+          message: 官方索引返回的版本号格式有误。
+      - id: scope  # 按运行身份确定环境变量范围
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: envAccess  # 检查该范围的环境变量读写权限
+        use: checkEnvAccess
+        params:
+          scope: {expr: 'steps.scope'}
+      - id: envForm  # 有权限时选择是否写环境变量
+        when: {expr: 'steps.envAccess.readable && steps.envAccess.writable'}
+        fields:
+          - key: writeEnv
+            title: {expr: 'if(steps.system.isAdmin, "设置系统级 Node.js 环境变量", "设置当前用户的 Node.js 环境变量")'}
+            type: bool
+            default: false
+      - id: forAll  # 判断是否需要给所有用户使用
+        value: {expr: 'steps.scope == "system" && steps.envForm.writeEnv == true'}
+      - id: access  # 检查安装父目录的创建和通行权限
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.pick.root'}
+          traverseFor: {expr: 'if(steps.forAll, "allUsers", "currentUser")'}
+      - id: cannotInstall  # 下载前拦截明确的目录权限问题
+        when: {expr: 'steps.access.canCreateDirectory != true || (steps.forAll && steps.access.canTraverse == false)'}
+        finish:
+          result: failed
+          message: {expr: 'if(steps.access.canCreateDirectory != true, "无法在所选位置创建 Node.js 子目录。", "普通用户无法进入所选安装位置，请选择共享目录。")'}
+      - id: arm  # 区分 Linux 32 位 ARM 的指令集
+        when: {expr: 'steps.system.platform == "linux" && steps.system.architecture == "arm"'}
+        use: runCommand
+        params:
+          command: uname
+          args: ["-m"]
+      - id: target  # 生成官方归档使用的平台标记
+        value:
+          os: {expr: 'if(steps.system.platform == "windows", "win", if(steps.system.platform == "macos", "darwin", "linux"))'}
+          arch:
+            expr: >-
+              if(steps.system.architecture == "aarch64", "arm64",
+                if(steps.system.platform == "linux" && steps.system.architecture == "arm",
+                  if(regexExtract(steps.arm.stdout, "^armv[78]l") != null, "armv7l", coalesce(regexExtract(steps.arm.stdout, "^armv6l"), "arm")),
+                  steps.system.architecture))
+          abi: {expr: 'if(steps.system.libc == "musl", "-musl", "")'}
+          extension: {expr: 'if(steps.system.platform == "windows", ".zip", ".tar.gz")'}
+      - id: releaseUrl  # 定位所选版本的官方下载目录
+        value: {expr: 'concat("https://nodejs.org/dist/", steps.pick.version, "/")'}
+      - id: directory  # 使用版本和平台命名独立安装目录
+        value:
+          expr: >-
+            concat("node-", steps.pick.version, "-", steps.target.os,
+              "-", steps.target.arch, steps.target.abi)
+      - id: filename  # 拼出要下载的归档文件名
+        value: {expr: 'concat(steps.directory, steps.target.extension)'}
+      - id: manifest  # 获取该版本官方 SHA-256 清单
+        use: httpRequest
+        params:
+          method: GET
+          url: {expr: 'concat(steps.releaseUrl, "SHASUMS256.txt")'}
+      - id: manifestFailed  # 无法校验时停止下载
+        when: {expr: 'steps.manifest.statusCode != 200'}
+        finish:
+          result: failed
+          message: 无法获取所选版本的官方校验清单。
+      - id: checksumLine  # 从清单中查找目标归档
+        value:
+          expr: >-
+            regexExtract(decodeText(steps.manifest.body, "utf-8"),
+              concat("^[[:xdigit:]]{64}[[:blank:]]+[*]?", steps.filename, "[[:space:]]*$"))
+      - id: unavailable  # 文件名必须与所选版本和平台完全相同
+        when:
+          expr: >-
+            steps.checksumLine == null ||
+            regexExtract(steps.checksumLine, "[[:blank:]]+[*]?([^[:space:]]+)[[:space:]]*$", 1) != steps.filename
+        finish:
+          result: failed
+          message: {expr: 'concat("该版本未提供本机可用的官方归档：", steps.filename)'}
+      - id: work  # 在目标文件系统上创建临时目录
+        use: createTempDirectory
+        params:
+          parent: {expr: 'steps.pick.root'}
+      - id: undoWork  # 回滚时清理下载和解压文件
+        rollbackFor: work
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.work.path'}
+          recursive: true
+      - id: archive  # 下载归档并校验 SHA-256
+        use: downloadFile
+        params:
+          url: {expr: 'concat(steps.releaseUrl, steps.filename)'}
+          destination: {expr: 'steps.work.path'}
+          sha256: {expr: 'regexExtract(steps.checksumLine, "^[[:xdigit:]]{64}")'}
+      - id: unpack  # 解压并去掉归档的顶层目录
+        use: extractArchive
+        params:
+          path: {expr: 'steps.archive.path'}
+          destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "node")'}
+          stripRoot: true
+      - id: verify  # 验证归档内的 Node.js 和 npm 能运行
+        call: verifyNode
+        params:
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.unpack.path'}
+      - id: installed  # 移入独立目录，同名目录会保留
+        use: moveDirectory
+        params:
+          source: {expr: 'steps.unpack.path'}
+          destination: {expr: 'pathJoin(steps.system.platform, steps.pick.root, steps.directory)'}
+      - id: undoInstall  # 回滚时删除本次安装的版本
+        rollbackFor: installed
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.installed.path'}
+          recursive: true
+      - id: grant  # 系统级启用时授予普通用户读取和执行权限
+        when: {expr: 'steps.forAll'}
+        use: grantPathAccess
+        params:
+          path: {expr: 'steps.installed.path'}
+          to: allUsers
+          access: readExecute
+          recursive: true
+      - id: onlyInstall  # 仅安装时显示版本目录并结束
+        when: {expr: 'steps.envForm.writeEnv != true'}
+        finish:
+          result: success
+          message: {expr: 'concat("已安装到 ", steps.installed.path, if(steps.envAccess.readable && steps.envAccess.writable, "", "。权限不足，已跳过环境变量设置。"))'}
+      - id: activate  # 将环境变量切换到新安装的版本
+        call: switchNode
+        params:
+          scope: {expr: 'steps.scope'}
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.installed.path'}
+      - id: done  # 报告已安装并启用的版本目录
+        finish:
+          result: success
+          message: {expr: 'concat("已安装并启用 ", steps.installed.path)'}
+
+  - id: current
+    title: 查看当前 Node.js 版本
+    steps:
+      - id: system  # 确定本机命令名和用户目录
+        use: getSystemInfo
+      - id: node  # 查找 PATH 实际使用的 Node
+        use: commandExists
+        params:
+          command: {expr: 'executableName(steps.system.platform, "node")'}
+      - id: missing  # 未安装时给出提示
+        when: {expr: '!steps.node.exists'}
+        finish:
+          result: success
+          message: 当前 PATH 中找不到 node。
+      - id: version  # 读取当前 Node 版本
+        use: runCommand
+        params:
+          command: {expr: 'steps.node.path'}
+          args: ["--version"]
+      - id: failed  # 版本查询失败时显示错误
+        when: {expr: 'steps.version.exitCode != 0'}
+        finish:
+          result: failed
+          message: {expr: 'concat("无法查询 Node.js 版本。", steps.version.stderr)'}
+      - id: nodeInfo  # 保留 Node 版本号和实际路径
+        value:
+          expr: >-
+            concat("Node.js ", coalesce(regexExtract(steps.version.stdout, "^v[0-9]+[.][0-9]+[.][0-9]+[0-9A-Za-z.+-]*"), "版本未识别"),
+              "\n执行路径：", steps.node.path)
+      - id: npm  # 查找 PATH 上的 npm 启动器
+        use: commandExists
+        params:
+          command: npm
+      - id: noNpm  # 仅安装了 Node 时仍显示版本
+        when: {expr: '!steps.npm.exists'}
+        finish:
+          result: success
+          message: {expr: 'concat(steps.nodeInfo, "\nnpm 路径：当前 PATH 中找不到 npm，无法读取 npm 配置。")'}
+      - id: registry  # 读取 npm 镜像源
+        call: getNpmConfig
+        params:
+          command: {expr: 'steps.npm.path'}
+          cwd: {expr: 'steps.system.userHome'}
+          key: registry
+      - id: prefix  # 读取全局安装根目录
+        call: getNpmConfig
+        params:
+          command: {expr: 'steps.npm.path'}
+          cwd: {expr: 'steps.system.userHome'}
+          key: prefix
+      - id: cache  # 读取缓存目录
+        call: getNpmConfig
+        params:
+          command: {expr: 'steps.npm.path'}
+          cwd: {expr: 'steps.system.userHome'}
+          key: cache
+      - id: packages  # npm 的全局包在 Windows 和 Unix 使用不同的子目录
+        when: {expr: 'steps.prefix.value != null'}
+        value: {expr: 'pathJoin(steps.system.platform, steps.prefix.value, if(steps.system.platform == "windows", "node_modules", "lib/node_modules"))'}
+      - id: report  # 汇总命令路径、镜像源和目录
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat(steps.nodeInfo, "\nnpm 路径：", steps.npm.path,
+                "\nnpm 镜像源：", coalesce(steps.registry.value, "读取失败"),
+                "\nnpm 全局包目录：", coalesce(steps.packages, "读取失败"),
+                       "\nnpm 缓存目录：", coalesce(steps.cache.value, "读取失败"))
+
+  - id: switch
+    title: 切换 Node.js 版本
+    steps:
+      - id: system  # 读取平台和运行身份
+        use: getSystemInfo
+      - id: scope  # 管理员写系统变量，普通用户写用户变量
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: access  # 检查环境变量权限
+        use: checkEnvAccess
+        params:
+          scope: {expr: 'steps.scope'}
+      - id: denied  # 权限不足时停止切换
+        when: {expr: '!steps.access.readable || !steps.access.writable'}
+        finish:
+          result: failed
+          message: 无法读写当前范围的环境变量。
+      - id: pick  # 选择包含整套 Node 和 npm 的版本目录
+        fields:
+          - key: home
+            title: Node.js 版本根目录
+            type: file
+            mode: directory
+            required: true
+      - id: verify  # 先验证新版本，再清理旧配置
+        call: verifyNode
+        params:
+          home: {expr: 'steps.pick.home'}
+          platform: {expr: 'steps.system.platform'}
+      - id: sharedNode  # 检查普通用户能否执行 node
+        when: {expr: 'steps.scope == "system"'}
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.verify.node'}
+          traverseFor: allUsers
+      - id: sharedNpm  # 检查普通用户能否执行 npm 启动器
+        when: {expr: 'steps.scope == "system"'}
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.verify.npm'}
+          traverseFor: allUsers
+      - id: inaccessible  # 明确无法执行时保留旧配置
+        when: {expr: 'steps.scope == "system" && (steps.sharedNode.canExecute == false || steps.sharedNpm.canExecute == false)'}
+        finish:
+          result: failed
+          message: 普通用户无法使用这套 Node.js 或 npm，请检查目录和程序权限。
+      - id: activate  # 清理旧配置并启用所选版本
+        call: switchNode
+        params:
+          scope: {expr: 'steps.scope'}
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.pick.home'}
+      - id: done  # 显示切换后的两个版本
+        finish:
+          result: success
+          message: {expr: 'concat("已切换至 Node.js ", steps.verify.version, "，npm ", steps.verify.npmVersion)'}
+
+  - id: uninstall
+    title: 卸载指定 Node.js
+    steps:
+      - id: system  # 读取平台和运行身份
+        use: getSystemInfo
+      - id: scope  # 确定本次可清理的环境变量范围
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: pick  # 选择整个版本目录，包含装在其中的全局 npm 包
+        fields:
+          - key: root
+            title: 要完整删除的 Node.js 版本目录（包括其中的全局 npm 包）
+            type: file
+            mode: directory
+            required: true
+      - id: name  # 只接受独立版本目录，防止误删共享前缀
+        value: {expr: 'fileName(steps.system.platform, steps.pick.root)'}
+      - id: invalidDirectory  # 拒绝安装父目录及系统公共目录
+        when:
+          expr: >-
+            regexExtract(steps.name, "^node(-v[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?-(linux|darwin|win)-[0-9a-z]+(-musl)?|[0-9]+)$") != steps.name
+        finish:
+          result: failed
+          message: 请选择官方版本目录（如 node-v24.14.0-linux-x64）或独立的 node25 这类目录。
+      - id: paths  # 定位版本目录内部的程序和 npm 包
+        call: nodePaths
+        params:
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.pick.root'}
+      - id: node  # 确认所选目录确实有 Node
+        use: commandExists
+        params:
+          command: {expr: 'steps.paths.node'}
+      - id: npm  # 确认所选目录还有随附的 npm 启动器
+        use: commandExists
+        params:
+          command: {expr: 'steps.paths.npm'}
+      - id: notNode  # 正常发行目录才允许删除
+        when: {expr: '!steps.node.exists || !steps.npm.exists'}
+        finish:
+          result: failed
+          message: 所选目录缺少 Node.js 或 npm 启动器。
+      - id: manifest  # 读取包信息，无需运行待删除的程序
+        use: readFile
+        params:
+          path: {expr: 'steps.paths.manifest'}
+          encoding: UTF-8
+      - id: notNpm  # 排除其他目录中碰巧同名的命令
+        when: {expr: 'parseJson(steps.manifest.content).name != "npm"'}
+        finish:
+          result: failed
+          message: 所选目录未找到有效的 npm 包信息。
+      - id: deleteAccess  # 检查整棵目录的删除权限
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.pick.root'}
+          recursive: true
+      - id: denied  # 无法完整删除时保留配置
+        when: {expr: 'steps.deleteAccess.type != "directory" || steps.deleteAccess.canDelete != true'}
+        finish:
+          result: failed
+          message: 无法完整删除所选版本目录。
+      - id: other  # 卸载前只读检查另一个范围
+        value: {expr: 'if(steps.scope == "user", "system", "user")'}
+      - id: otherHome  # 确认另一范围的 NODE_HOME
+        use: getEnv
+        params:
+          name: NODE_HOME
+          scope: {expr: 'steps.other'}
+      - id: otherPath  # 检查另一范围显式写入的命令目录
+        use: getEnv
+        params:
+          name: PATH
+          scope: {expr: 'steps.other'}
+      - id: inUse  # 另一范围仍指向目标时阻止删除
+        when:
+          expr: >-
+            pathEquals(steps.system.platform, steps.otherHome.value, steps.pick.root) ||
+            (steps.otherPath.exists && pathListContains(steps.system.platform, steps.otherPath.rawValue, steps.paths.bin))
+        finish:
+          result: failed
+          message: 另一范围的环境变量仍指向这个 Node.js，请先调整对应配置。
+      - id: currentHome  # 检查本范围是否声明了这个版本
+        use: getEnv
+        params:
+          scope: {expr: 'steps.scope'}
+          name: NODE_HOME
+      - id: running  # 检查进程从外部启动脚本继承的 NODE_HOME
+        use: getEnv
+        params:
+          scope: run
+          name: NODE_HOME
+      - id: unmanaged  # 正在使用却无法归属于本范围时保留目录
+        when:
+          expr: >-
+            pathEquals(steps.system.platform, steps.running.value, steps.pick.root) &&
+            !pathEquals(steps.system.platform, steps.currentHome.value, steps.pick.root)
+        finish:
+          result: failed
+          message: 当前进程继承了这个 NODE_HOME，但本范围未配置它。请先调整外部启动配置，再从新会话卸载。
+      - id: clean  # 只清理本范围中指向目标的配置
+        call: cleanNode
+        params:
+          scope: {expr: 'steps.scope'}
+          platform: {expr: 'steps.system.platform'}
+          home: {expr: 'steps.pick.root'}
+      - id: remove  # 递归删除选定的独立版本目录
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.pick.root'}
+          recursive: true
+      - id: done  # 显示已删除的版本目录
+        finish:
+          result: success
+          message: {expr: 'concat("已卸载 ", steps.pick.root)'}
+
+  - id: setRegistry
+    title: 设置 npm 镜像源
+    group: npm 配置
+    steps:
+      - id: pick  # 选择预设源或自定义地址
+        fields:
+          - key: registry
+            title: npm 镜像源
+            type: select
+            required: true
+            options:
+              - label: npm 官方源
+                value: https://registry.npmjs.org/
+              - label: npmmirror 国内镜像
+                value: https://registry.npmmirror.com/
+              - label: 自定义地址
+                value: custom
+      - id: custom  # 选择自定义时才询问地址
+        when: {expr: 'steps.pick.registry == "custom"'}
+        fields:
+          - key: url
+            title: 镜像源地址（HTTP 或 HTTPS）
+            type: input
+            required: true
+      - id: registry  # 取最终使用的地址
+        value: {expr: 'if(steps.pick.registry == "custom", steps.custom.url, steps.pick.registry)'}
+      - id: invalid  # 校验地址后再写入配置
+        when:
+          expr: >-
+            regexExtract(steps.registry, "^https?://([[:alnum:]][[:alnum:].-]*|\\[[[:xdigit:]:.]+\\])(:[0-9]+)?(/[^[:space:]?#]*)?$") != steps.registry
+        finish:
+          result: failed
+          message: 请输入包含主机名的 HTTP 或 HTTPS 镜像源地址。
+      - id: save  # 更新当前用户的默认 registry
+        call: setNpmConfig
+        params:
+          key: registry
+          value: {expr: 'steps.registry'}
+      - id: done  # 显示已保存的地址
+        finish:
+          result: success
+          message: {expr: 'concat("已设置当前用户的 npm 镜像源：", steps.registry)'}
+
+  - id: setDirectories
+    title: 设置 npm 全局包和缓存目录
+    group: npm 配置
+    steps:
+      - id: paths  # 两个目录独立选择，留空即沿用原配置
+        fields:
+          - key: prefix
+            title: 全局安装根目录（prefix，可选）
+            type: file
+            mode: directory
+          - key: cache
+            title: 缓存目录（cache，可选）
+            type: file
+            mode: directory
+      - id: unchanged  # 两项均未选择时结束
+        when: {expr: 'steps.paths.prefix == null && steps.paths.cache == null'}
+        finish:
+          result: success
+          message: 未选择目录，已保留原配置。
+      - id: prefix  # 选了全局安装根目录才写 prefix
+        when: {expr: 'steps.paths.prefix != null'}
+        call: setNpmConfig
+        params:
+          key: prefix
+          value: {expr: 'steps.paths.prefix'}
+      - id: cache  # 选了缓存目录才写 cache
+        when: {expr: 'steps.paths.cache != null'}
+        call: setNpmConfig
+        params:
+          key: cache
+          value: {expr: 'steps.paths.cache'}
+      - id: done  # 修改 prefix 时给出全局命令所在目录
+        finish:
+          result: success
+          message:
+            expr: >-
+              if(steps.paths.prefix == null, concat("已设置 npm 缓存目录：", steps.paths.cache),
+                concat("已保存 npm 目录设置。全局命令目录：", if(steps.prefix.platform == "windows",
+                  steps.paths.prefix, pathJoin(steps.prefix.platform, steps.paths.prefix, "bin"))))
