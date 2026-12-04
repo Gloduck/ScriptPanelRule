@@ -1,0 +1,921 @@
+id: agent-browser
+title: agent-browser 管理
+description: 安装和升级原生命令、管理 Chrome 内核，并向客户端安装官方 skill。
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="#272941"/>
+    <rect x="10" y="14" width="44" height="35" rx="6" fill="#D5CCFF"/>
+    <path fill="#8074BA" d="M10 23h44v-3a6 6 0 0 0-6-6H16a6 6 0 0 0-6 6z"/>
+    <path fill="#393157" d="m24 28 16 9-7 2-3 7z"/>
+  </svg>
+platforms: [windows, macos, linux]
+
+templates:
+  location:
+    inputs: [mode]
+    steps:
+      - id: sys
+        use: getSystemInfo
+      - id: scope
+        value: {expr: 'if(steps.sys.isAdmin, "system", "user")'}
+      - id: windowsRoot
+        when: {expr: 'steps.sys.platform == "windows"'}
+        use: getEnv
+        params: {name: SystemRoot, scope: run}
+      - id: shell
+        value: {expr: 'if(steps.sys.platform == "windows", pathJoin("windows", steps.windowsRoot.value, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "/bin/sh")'}
+      - id: saved
+        use: getEnv
+        params: {name: AGENT_BROWSER_HOME, scope: {expr: 'steps.scope'}}
+      - id: previous
+        value: {expr: 'coalesce(steps.saved.value, "")'}
+      - id: found
+        when: {expr: '!steps.sys.isAdmin && steps.previous == "" && (inputs.mode == "status" || inputs.mode == "require")'}
+        use: commandExists
+        params: {command: agent-browser}
+      - id: form
+        when: {expr: 'inputs.mode == "install" || inputs.mode == "choose"'}
+        fields:
+          - {key: directory, title: {expr: 'if(steps.sys.isAdmin, "选择所有用户可访问、只有管理员可修改的安装目录", "选择 agent-browser 的安装目录")'}, type: file, mode: directory, required: true, value: {expr: 'steps.previous'}}
+      - id: dir
+        value: {expr: 'if(inputs.mode == "install" || inputs.mode == "choose", steps.form.directory, if(steps.found.exists == true, pathJoin(steps.sys.platform, steps.found.path, ".."), steps.previous))'}
+      - id: browserPath
+        when: {expr: 'inputs.mode == "status"'}
+        use: getEnv
+        params: {name: AGENT_BROWSER_EXECUTABLE_PATH, scope: {expr: 'steps.scope'}}
+      - id: browserEngine
+        when: {expr: 'inputs.mode == "status"'}
+        use: getEnv
+        params: {name: AGENT_BROWSER_ENGINE, scope: {expr: 'steps.scope'}}
+      - id: browserSettings
+        when: {expr: 'inputs.mode == "status"'}
+        value:
+          expr: >-
+            concat(if(steps.sys.isAdmin, "系统", "用户"), "范围的浏览器设置",
+              "\n可执行文件：", coalesce(steps.browserPath.value, "未设置"), "\n引擎：", coalesce(steps.browserEngine.value, "未设置"))
+      - id: unconfigured
+        when: {expr: 'steps.dir == "" && inputs.mode == "status"'}
+        finish: {result: success, message: {expr: 'concat(if(steps.sys.isAdmin, "尚未配置系统范围的 agent-browser 安装目录。", "尚未配置当前用户的 agent-browser 安装目录。"), "\n", steps.browserSettings)'}}
+      - id: missing
+        when: {expr: 'steps.dir == ""'}
+        finish: {result: failed, message: 请先安装 agent-browser。}
+      - id: root
+        use: getPathInfo
+        params: {path: {expr: 'steps.dir'}}
+      - id: name
+        value: {expr: 'executableName(steps.sys.platform, "agent-browser")'}
+      - id: file
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.sys.platform, steps.root.absolutePath, steps.name)'}}
+      - id: marker
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.sys.platform, steps.root.absolutePath, ".agent-browser-files")'}}
+      - id: markerAccess
+        when: {expr: 'steps.marker.type == "file" && inputs.mode != "choose" && inputs.mode != "require"'}
+        use: checkPathAccess
+        params: {path: {expr: 'steps.marker.absolutePath'}}
+      - id: owner
+        when: {expr: 'steps.markerAccess.readable == true'}
+        use: readFile
+        params: {path: {expr: 'steps.marker.absolutePath'}, encoding: UTF-8}
+      - id: managed
+        value: {expr: 'steps.owner.content == concat("agent-browser/v1/", steps.scope)'}
+      - id: conflict
+        when: {expr: '(inputs.mode == "install" || inputs.mode == "upgrade" || inputs.mode == "uninstall") && steps.marker.exists && !steps.managed'}
+        finish: {result: failed, message: 此目录没有本范围的安装标记。其他范围或外部安装可通过「切换安装目录」使用。}
+      - id: linkedRoot
+        when: {expr: 'steps.root.type == "link" && steps.root.realPath != null && (inputs.mode == "choose" || inputs.mode == "require")'}
+        use: getPathInfo
+        params: {path: {expr: 'steps.root.realPath'}}
+      - id: available
+        use: commandExists
+        params: {command: {expr: 'steps.file.absolutePath'}}
+      - id: unavailable
+        when: {expr: 'inputs.mode != "status" && steps.root.type != "directory" && steps.linkedRoot.type != "directory"'}
+        finish: {result: failed, message: {expr: 'concat("找不到安装目录：", steps.dir)'}}
+      - id: sharedRoot
+        when: {expr: 'steps.sys.isAdmin && (inputs.mode == "install" || inputs.mode == "upgrade")'}
+        use: checkPathAccess
+        params: {path: {expr: 'steps.root.absolutePath'}, traverseFor: allUsers}
+      - id: privateRoot
+        when: {expr: 'steps.sharedRoot.canTraverse == false'}
+        finish: {result: failed, message: 普通用户无法进入此安装目录，请选择可以共享的目录。}
+      - id: unowned
+        when: {expr: '(inputs.mode == "upgrade" || inputs.mode == "uninstall") && !steps.managed'}
+        finish: {result: failed, message: 未找到本规则的安装记录，请先安装 agent-browser。}
+      - id: missingProgram
+        when: {expr: 'inputs.mode == "require" && !steps.available.exists'}
+        finish: {result: failed, message: {expr: 'concat("当前目录没有 agent-browser 程序：", steps.file.absolutePath)'}}
+    outputs:
+      markerExists: {expr: 'steps.marker.exists'}
+      browserSettings: {expr: 'steps.browserSettings'}
+      platform: {expr: 'steps.sys.platform'}
+      arch: {expr: 'steps.sys.architecture'}
+      libc: {expr: 'steps.sys.libc'}
+      home: {expr: 'steps.sys.userHome'}
+      dir: {expr: 'steps.root.absolutePath'}
+      real: {expr: 'steps.root.realPath'}
+      name: {expr: 'steps.name'}
+      exe: {expr: 'steps.file.absolutePath'}
+      hasFile: {expr: 'steps.file.exists'}
+      scope: {expr: 'steps.scope'}
+      label: {expr: 'if(steps.sys.isAdmin, "系统", "用户")'}
+      shell: {expr: 'steps.shell'}
+      managed: {expr: 'steps.managed'}
+      previous: {expr: 'steps.previous'}
+      saved: {expr: 'steps.saved'}
+      lock: {expr: 'pathJoin(steps.sys.platform, if(!steps.sys.isAdmin, steps.sys.userHome, if(steps.sys.platform == "windows", steps.windowsRoot.value, "/etc")), ".agent-browser-install.lock")'}
+
+  fetch:
+    inputs: [home, stage, upgrade]
+    steps:
+      - id: network
+        fields:
+          - key: githubProxy
+            title: {expr: 'if(inputs.upgrade, "GitHub 二进制下载代理（升级将替换程序及 skill-data、skills/agent-browser 目录）", "GitHub 二进制下载代理")'}
+            type: select
+            required: true
+            default: direct
+            options:
+              - {label: 直连, value: direct}
+              - {label: 主站 IPv4（gh-proxy.org）, value: gh-proxy.org}
+              - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
+              - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
+              - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
+      - id: names
+        value: {macos: darwin, windows: win32, linux: linux, aarch64: arm64, x64: x64}
+      - id: asset
+        value: {expr: 'concat("agent-browser-", steps.names[inputs.home.platform], if(inputs.home.platform == "linux" && inputs.home.libc == "musl", "-musl", ""), "-", coalesce(steps.names[inputs.home.arch], inputs.home.arch), if(inputs.home.platform == "windows", ".exe", ""))'}
+      - id: latest
+        use: httpRequest
+        params: {method: HEAD, url: https://github.com/vercel-labs/agent-browser/releases/latest, followRedirects: false}
+      - id: version
+        value: {expr: 'regexExtract(coalesce(steps.latest.headers.Location, ""), "/releases/tag/v([0-9]+[.][0-9]+[.][0-9]+)$", 1)'}
+      - id: unavailable
+        when: {expr: 'steps.version == null'}
+        finish: {result: failed, message: GitHub 未返回正式版发布信息。}
+      - id: files
+        use: httpRequest
+        params: {method: GET, url: {expr: 'concat("https://github.com/vercel-labs/agent-browser/releases/expanded_assets/v", steps.version)'}}
+      - id: item
+        value: {expr: 'first(split(decodeText(steps.files.body, "UTF-8"), "</li>"), row, contains(row, concat("/releases/download/v", steps.version, "/", steps.asset, "\"")))'}
+      - id: digest
+        value: {expr: 'regexExtract(coalesce(steps.item, ""), "sha256:([0-9a-f]{64})", 1)'}
+      - id: unsupported
+        when: {expr: 'steps.digest == null'}
+        finish: {result: failed, message: {expr: 'concat("没有找到当前平台的正式版或 SHA-256：", steps.asset)'}}
+      - id: binaryUrl
+        value: {expr: 'concat("https://github.com/vercel-labs/agent-browser/releases/download/v", steps.version, "/", steps.asset)'}
+      # 原生命令 skills get 依赖同版本 npm 包中的资源文件。
+      - id: npm
+        use: httpRequest
+        params: {method: GET, url: {expr: 'concat("https://registry.npmjs.org/agent-browser/", steps.version)'}}
+      - id: unpublished
+        when: {expr: 'steps.npm.statusCode != 200'}
+        finish: {result: failed, message: 暂时无法取得同版本的官方 skill 资源包。}
+      - id: meta
+        value: {expr: 'parseJson(steps.npm.body)'}
+      - id: integrity
+        value: {expr: 'regexExtract(coalesce(steps.meta.dist.integrity, ""), "^sha512-([A-Za-z0-9+/]{86}==)$", 1)'}
+      - id: invalid
+        when: {expr: 'steps.meta.version != steps.version || steps.meta.name != "agent-browser" || steps.integrity == null'}
+        finish: {result: failed, message: 同版本资源的发布信息或 SHA-512 不完整。}
+      - id: winHash
+        when: {expr: 'inputs.home.platform == "windows"'}
+        use: runCommand
+        params:
+          command: {expr: 'inputs.home.shell'}
+          args: ["-NoProfile", "-NonInteractive", "-Command", {expr: "concat(\"[BitConverter]::ToString([Convert]::FromBase64String('\", steps.integrity, \"')).Replace('-','').ToLowerInvariant()\")"}]
+      - id: unixHash
+        when: {expr: 'inputs.home.platform != "windows"'}
+        use: runCommand
+        params:
+          command: {expr: 'inputs.home.shell'}
+          args: [-c, 'PATH=/usr/bin:/bin; export PATH; printf %s "$1" | base64 "$2" | od -An -v -tx1 | tr -d "[:space:]"', sh, {expr: 'steps.integrity'}, {expr: 'if(inputs.home.platform == "macos", "-D", "-d")'}]
+      - id: hex
+        value: {expr: 'trim(coalesce(steps.winHash.stdout, steps.unixHash.stdout))'}
+      - id: archive
+        use: downloadFile
+        params:
+          url: {expr: 'concat("https://registry.npmjs.org/agent-browser/-/agent-browser-", steps.version, ".tgz")'}
+          destination: {expr: 'inputs.stage'}
+          name: resources.tgz
+          sha512: {expr: 'steps.hex'}
+      - id: unpack
+        use: extractArchive
+        params: {path: {expr: 'steps.archive.path'}, destination: {expr: 'pathJoin(inputs.home.platform, inputs.stage, "new")'}, stripRoot: true}
+      - id: binary
+        use: downloadFile
+        params:
+          url: {expr: 'if(steps.network.githubProxy == "direct", steps.binaryUrl, concat("https://", steps.network.githubProxy, "/", steps.binaryUrl))'}
+          destination: {expr: 'steps.unpack.path'}
+          name: {expr: 'inputs.home.name'}
+          sha256: {expr: 'steps.digest'}
+      - id: access
+        when: {expr: 'inputs.home.platform != "windows"'}
+        use: grantPathAccess
+        params: {path: {expr: 'steps.binary.path'}, to: owner, access: readExecute}
+      - id: check
+        use: runCommand
+        params: {command: {expr: 'steps.binary.path'}, args: ["--version"]}
+      - id: core
+        use: runCommand
+        params: {command: {expr: 'steps.binary.path'}, args: [skills, get, core]}
+      - id: bad
+        when: {expr: 'steps.check.exitCode != 0 || steps.core.exitCode != 0 || trim(steps.core.stdout) == ""'}
+        finish: {result: failed, message: 原生命令或同版本 skill 资源无法使用，已保留原安装。}
+    outputs:
+      version: {expr: 'trim(steps.check.stdout)'}
+
+  deploy:
+    inputs: [home, stage, action, runtime]
+    steps:
+      - id: marker
+        when: {expr: 'inputs.action != "uninstall"'}
+        use: createFile
+        params: {path: {expr: 'pathJoin(inputs.home.platform, inputs.stage, "new", ".agent-browser-files")'}, content: {expr: 'concat("agent-browser/v1/", inputs.home.scope)'}}
+      - id: sharedFiles
+        when: {expr: 'inputs.action != "uninstall" && inputs.home.scope == "system"'}
+        use: grantPathAccess
+        params: {path: {expr: 'pathJoin(inputs.home.platform, inputs.stage, "new")'}, to: allUsers, access: readExecute, recursive: true}
+      # Windows 可能锁定正在运行的程序，先移动可执行文件能在更改资源前发现占用。
+      - id: scripts
+        value:
+          unix: |
+            set -eu
+            PATH=$4; export PATH
+            action=$1; root=$2; stage=$3; old=$stage/old; new=$stage/new
+            items='agent-browser skill-data skills/agent-browser .agent-browser-files'
+            exists() { [ -e "$1" ] || [ -L "$1" ]; }
+            fail() { echo "$*" >&2; exit 1; }
+            cd "$root"
+            [ ! -L skills ] && { [ ! -e skills ] || [ -d skills ]; } || fail "skills 路径冲突。"
+            if [ "$action" = install ]; then
+              for item in $items; do if exists "$item"; then fail "已有同名文件或目录：$item"; fi; done
+            fi
+            mkdir -p "$old/skills" skills
+            saved=''; placed=''
+            rollback() {
+              for item in $placed; do mv "$item" "$new/$item"; done
+              for item in $saved; do mv "$old/$item" "$item"; done
+            }
+            trap 'code=$?; [ "$code" = 0 ] || rollback' 0
+            if [ "$action" != install ]; then
+              for item in $items; do
+                exists "$item" || continue
+                mv "$item" "$old/$item"; saved="$item $saved"
+              done
+            fi
+            if [ "$action" != uninstall ]; then
+              for item in $items; do mv "$new/$item" "$item"; placed="$item $placed"; done
+            fi
+          windows: |
+            param($action, $root, $stage)
+            $ErrorActionPreference = 'Stop'
+            $new = Join-Path $stage new; $old = Join-Path $stage old
+            $marker = '.agent-browser-files'
+            $items = @('agent-browser.exe','skill-data','skills/agent-browser',$marker)
+            Set-Location -LiteralPath $root
+            $skills = Get-Item -LiteralPath skills -Force -ErrorAction SilentlyContinue
+            if ($skills -and (!$skills.PSIsContainer -or ($skills.Attributes -band [IO.FileAttributes]::ReparsePoint))) { throw 'Conflicting skills path' }
+            if ($action -eq 'install') {
+              foreach ($item in $items) { if (Get-Item -LiteralPath $item -Force -ErrorAction SilentlyContinue) { throw "Path already exists: $item" } }
+            }
+            [void][IO.Directory]::CreateDirectory((Join-Path $old skills))
+            [void][IO.Directory]::CreateDirectory((Join-Path $root skills))
+            $saved = @(); $placed = @()
+            try {
+              if ($action -ne 'install') {
+                foreach ($item in $items) {
+                  if (Get-Item -LiteralPath $item -Force -ErrorAction SilentlyContinue) {
+                    Move-Item -LiteralPath $item -Destination (Join-Path $old $item); $saved += $item
+                  }
+                }
+              }
+              if ($action -ne 'uninstall') {
+                foreach ($item in $items) { Move-Item -LiteralPath (Join-Path $new $item) -Destination (Join-Path $root $item); $placed += $item }
+              }
+            } catch {
+              foreach ($item in $placed) { Move-Item -LiteralPath $item -Destination (Join-Path $new $item) }
+              foreach ($item in $saved) { Move-Item -LiteralPath (Join-Path $old $item) -Destination (Join-Path $root $item) }
+              throw
+            }
+      - id: windows
+        when: {expr: 'inputs.home.platform == "windows"'}
+        use: createFile
+        params:
+          path: {expr: 'pathJoin("windows", inputs.stage, "deploy.ps1")'}
+          content: {expr: 'concat("\uFEFF", steps.scripts.windows)'}
+      - id: argv
+        value:
+          windows: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", {expr: 'steps.windows.path'}, {expr: 'inputs.action'}, {expr: 'inputs.home.dir'}, {expr: 'inputs.stage'}]
+          unix: [-c, {expr: 'steps.scripts.unix'}, deploy, {expr: 'inputs.action'}, {expr: 'inputs.home.dir'}, {expr: 'inputs.stage'}, {expr: 'inputs.runtime.runPath'}]
+      - id: run
+        use: runCommand
+        params:
+          command: {expr: 'inputs.home.shell'}
+          args: {expr: 'if(inputs.home.platform == "windows", steps.argv.windows, steps.argv.unix)'}
+      - id: error
+        when: {expr: 'steps.run.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("无法更改安装文件。", steps.run.stderr)'}}
+
+  changeEnv:
+    inputs: [name, scope, mode, value]
+    steps:
+      - id: before
+        use: getEnv
+        params: {name: {expr: 'inputs.name'}, scope: {expr: 'inputs.scope'}}
+      - id: change
+        use: setEnv
+        params: {name: {expr: 'inputs.name'}, scope: {expr: 'inputs.scope'}, mode: {expr: 'inputs.mode'}, value: {expr: 'inputs.value'}}
+      - id: undo
+        rollbackFor: change
+        use: setEnv
+        params: {name: {expr: 'inputs.name'}, scope: {expr: 'inputs.scope'}, mode: {expr: 'if(steps.before.isExpanded, "setExpanded", "set")'}, value: {expr: 'steps.before.rawValue'}}
+
+  registration:
+    inputs: [home, active, uninstall]
+    steps:
+      - id: path
+        use: getEnv
+        params: {name: PATH, scope: {expr: 'inputs.home.scope'}}
+      - id: ref
+        value: {expr: 'if(inputs.home.platform == "windows", "%AGENT_BROWSER_HOME%", "${AGENT_BROWSER_HOME}")'}
+      - id: invalid
+        when: {expr: 'inputs.active && contains(inputs.home.dir, if(inputs.home.platform == "windows", ";", ":"))'}
+        finish: {result: failed, message: 安装目录包含 PATH 分隔符，请选择其他位置。}
+      - id: previousCommand
+        when: {expr: 'inputs.home.previous != "" && !pathEquals(inputs.home.platform, inputs.home.previous, inputs.home.dir)'}
+        use: commandExists
+        params: {command: {expr: 'pathJoin(inputs.home.platform, inputs.home.previous, inputs.home.name)'}}
+      - id: shared
+        when: {expr: '(steps.previousCommand.exists == true || inputs.uninstall) && pathListContains(inputs.home.platform, coalesce(steps.path.rawValue, ""), inputs.home.previous)'}
+        fields:
+          - key: remove
+            title: {expr: 'concat("同时从", inputs.home.label, " PATH 移除旧目录 ", inputs.home.previous, "（其他工具可能也在使用它）")'}
+            type: bool
+            value: false
+      - id: literal
+        value:
+          expr: >-
+            steps.path.exists && !steps.path.isExpanded &&
+            regexExtract(steps.path.rawValue, if(inputs.home.platform == "windows", "%[^%=]+%", "[$]([A-Za-z_][A-Za-z_0-9]*|[{][A-Za-z_][A-Za-z_0-9]*[}])")) != null
+      - id: fixed
+        value: {expr: 'steps.literal || pathListContains(inputs.home.platform, coalesce(steps.path.rawValue, ""), inputs.home.dir)'}
+      - id: prepare
+        when: {expr: 'inputs.active && !steps.fixed && !steps.path.isExpanded'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.home.scope'}
+          mode: setExpanded
+          value: {expr: 'if(steps.path.exists, steps.path.rawValue, if(inputs.home.platform == "windows", "", "${PATH}"))'}
+      - id: removeFixed
+        when: {expr: 'steps.shared.remove == true'}
+        call: changeEnv
+        params: {name: PATH, scope: {expr: 'inputs.home.scope'}, mode: remove, value: {expr: 'inputs.home.previous'}}
+      - id: removeRef
+        when: {expr: 'steps.path.isExpanded && pathListContains(inputs.home.platform, steps.path.rawValue, steps.ref)'}
+        call: changeEnv
+        params: {name: PATH, scope: {expr: 'inputs.home.scope'}, mode: remove, value: {expr: 'steps.ref'}}
+      - id: removeAlternate
+        when: {expr: 'inputs.home.platform != "windows" && steps.path.isExpanded && pathListContains(inputs.home.platform, steps.path.rawValue, "$AGENT_BROWSER_HOME")'}
+        call: changeEnv
+        params: {name: PATH, scope: {expr: 'inputs.home.scope'}, mode: remove, value: "$AGENT_BROWSER_HOME"}
+      - id: select
+        call: changeEnv
+        params: {name: AGENT_BROWSER_HOME, scope: {expr: 'inputs.home.scope'}, mode: set, value: {expr: 'if(inputs.uninstall, null, inputs.home.dir)'}}
+      - id: prepend
+        when: {expr: 'inputs.active'}
+        call: changeEnv
+        params: {name: PATH, scope: {expr: 'inputs.home.scope'}, mode: prepend, value: {expr: 'if(steps.fixed, inputs.home.dir, steps.ref)'}}
+
+  begin:
+    inputs: [home]
+    steps:
+      - id: lock
+        use: createFile
+        params: {path: {expr: 'inputs.home.lock'}, content: {expr: 'inputs.home.dir'}}
+      - id: release
+        rollbackFor: lock
+        use: deleteFile
+        params: {path: {expr: 'steps.lock.path'}}
+      - id: runPath
+        use: getEnv
+        params: {name: PATH, scope: run}
+      - id: saved
+        use: getEnv
+        params: {name: AGENT_BROWSER_HOME, scope: {expr: 'inputs.home.scope'}}
+      - id: marker
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(inputs.home.platform, inputs.home.dir, ".agent-browser-files")'}}
+      - id: changed
+        when: {expr: 'steps.saved.rawValue != inputs.home.saved.rawValue || steps.saved.isExpanded != inputs.home.saved.isExpanded || steps.marker.exists != inputs.home.markerExists'}
+        finish: {result: failed, message: 安装位置已经变更，请重新执行。}
+    outputs:
+      lock: {expr: 'steps.lock.path'}
+      runPath: {expr: 'if(inputs.home.scope == "system", "/usr/bin:/bin:/usr/sbin:/sbin", coalesce(steps.runPath.value, "/usr/bin:/bin"))'}
+
+  selectLocation:
+    inputs: [home]
+    steps:
+      - {id: begin, call: begin, params: {home: {expr: 'inputs.home'}}}
+      - id: executable
+        use: commandExists
+        params: {command: {expr: 'inputs.home.exe'}}
+      - id: shared
+        when: {expr: 'inputs.home.scope == "system" && steps.executable.exists'}
+        use: checkPathAccess
+        params: {path: {expr: 'inputs.home.exe'}, traverseFor: allUsers}
+      - id: private
+        when: {expr: 'steps.shared.canTraverse == false || steps.shared.canExecute == false'}
+        finish: {result: failed, message: 普通用户无法进入此目录或执行 agent-browser，请检查现有程序权限。}
+      - id: register
+        call: registration
+        params: {home: {expr: 'inputs.home'}, active: {expr: 'steps.executable.exists'}, uninstall: false}
+      - id: release
+        use: deleteFile
+        params: {path: {expr: 'steps.begin.lock'}}
+    outputs:
+      active: {expr: 'steps.executable.exists'}
+
+  package:
+    inputs: [action]
+    steps:
+      - id: home
+        call: location
+        params: {mode: {expr: 'inputs.action'}}
+      - id: selectExisting
+        when: {expr: 'inputs.action == "install" && steps.home.managed'}
+        call: selectLocation
+        params: {home: {expr: 'steps.home'}}
+      - id: existing
+        when: {expr: 'inputs.action == "install" && steps.home.managed'}
+        finish: {result: success, message: {expr: 'concat("此目录已有安装记录：", steps.home.dir, "。请使用「查看状态」或「升级」。")'}}
+      - id: conflict
+        when: {expr: '!steps.home.managed && steps.home.hasFile'}
+        finish: {result: failed, message: {expr: 'concat("目录中已有同名程序：", steps.home.exe, "。请选择其他目录。")'}}
+      - id: stage
+        use: createTempDirectory
+        params: {parent: {expr: 'steps.home.dir'}}
+      - id: fetch
+        call: fetch
+        params: {home: {expr: 'steps.home'}, stage: {expr: 'steps.stage.path'}, upgrade: {expr: 'inputs.action == "upgrade"'}}
+      - id: begin
+        call: begin
+        params: {home: {expr: 'steps.home'}}
+      - id: register
+        call: registration
+        params: {home: {expr: 'steps.home'}, active: true, uninstall: false}
+      - id: publish
+        call: deploy
+        params: {action: {expr: 'inputs.action'}, home: {expr: 'steps.home'}, stage: {expr: 'steps.stage.path'}, runtime: {expr: 'steps.begin'}}
+      - id: release
+        use: deleteFile
+        params: {path: {expr: 'steps.begin.lock'}}
+      - id: cli
+        use: commandExists
+        params: {command: agent-browser}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat(steps.fetch.version, "\n可执行文件：", steps.home.exe, if(steps.cli.exists && !pathEquals(steps.home.platform, steps.cli.path, steps.home.exe), concat("\n当前 PATH 优先使用：", steps.cli.path), "\n请在新终端运行 agent-browser。"))'}
+
+  skillTargets:
+    inputs: [remove]
+    steps:
+      - {id: sys, use: getSystemInfo}
+      - id: pick
+        fields:
+          - key: scope
+            title: skill 范围
+            type: select
+            required: true
+            value: user
+            options: [{label: 当前用户, value: user}, {label: 指定项目, value: project}]
+          - key: clients
+            title: {expr: 'if(inputs.remove, "从哪些客户端卸载 skill？", "向哪些客户端安装或更新 skill？")'}
+            type: multiSelect
+            required: true
+            options: [{label: Claude Code, value: claude}, {label: Codex, value: codex}, {label: GitHub Copilot, value: copilot}, {label: OpenCode, value: opencode}]
+      - id: project
+        when: {expr: 'steps.pick.scope == "project"'}
+        fields:
+          - {key: root, title: 项目目录, type: file, mode: directory, required: true}
+      - id: personal
+        value: {expr: 'steps.pick.scope == "user"'}
+      - id: root
+        value: {expr: 'if(steps.personal, steps.sys.userHome, steps.project.root)'}
+      - id: claude
+        when: {expr: 'steps.personal'}
+        use: getEnv
+        params: {name: CLAUDE_CONFIG_DIR, scope: run}
+      - id: xdg
+        when: {expr: 'steps.personal'}
+        use: getEnv
+        params: {name: XDG_CONFIG_HOME, scope: run}
+      - id: dirs
+        value:
+          claude: {expr: 'if(coalesce(steps.claude.value, "") != "", steps.claude.value, pathJoin(steps.sys.platform, steps.root, ".claude"))'}
+          codex: {expr: 'pathJoin(steps.sys.platform, steps.root, ".agents")'}
+          copilot: {expr: 'pathJoin(steps.sys.platform, steps.root, if(steps.personal, ".copilot", ".github"))'}
+          opencode: {expr: 'if(steps.personal, pathJoin(steps.sys.platform, if(coalesce(steps.xdg.value, "") != "", steps.xdg.value, pathJoin(steps.sys.platform, steps.root, ".config")), "opencode"), pathJoin(steps.sys.platform, steps.root, ".opencode"))'}
+      - id: labels
+        value: {claude: Claude Code, codex: Codex, copilot: GitHub Copilot, opencode: OpenCode}
+      - id: paths
+        value: {expr: 'map(steps.pick.clients, c, pathJoin(steps.sys.platform, steps.dirs[c], "skills", "agent-browser"))'}
+      - id: targets
+        value: {expr: 'if(steps.sys.platform == "windows", map(distinct(map(steps.paths, p, toLower(p))), key, first(steps.paths, p, toLower(p) == key)), distinct(steps.paths))'}
+      - id: confirm
+        when: {expr: 'inputs.remove'}
+        title: 确认卸载 skill
+        fields:
+          - key: remove
+            title: {expr: 'concat("从以下目录移除本规则安装的 agent-browser skill 文件？手动修改的已安装文件也会删除，自行新增的文件会保留。\n", join(steps.targets, "\n"))'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'inputs.remove && steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载 skill。}
+    outputs:
+      paths: {expr: 'steps.targets'}
+      labels: {expr: 'map(steps.targets, target, join(map(filter(steps.pick.clients, client, pathEquals(steps.sys.platform, target, pathJoin(steps.sys.platform, steps.dirs[client], "skills", "agent-browser"))), client, steps.labels[client]), "、"))'}
+      platform: {expr: 'steps.sys.platform'}
+
+  clientSkill:
+    inputs: [platform, dir, source, remove]
+    steps:
+      - id: unix
+        value: |
+          set -eu
+          dir=$1; source=$2; action=$3; file=$dir/SKILL.md; marker=$dir/.agent-browser-skill
+          fail() { echo "$*" >&2; exit 1; }
+          parent=$dir
+          while [ ! -e "$parent" ] && [ ! -L "$parent" ]; do parent=$(dirname "$parent"); done
+          [ -d "$parent" ] && [ -x "$parent" ] && [ ! -L "$dir" ] || fail "无法进入 skill 目录。"
+          [ ! -L "$marker" ] && [ ! -L "$file" ] || fail "skill 文件或标记是链接，已保留。"
+          owned=false
+          if [ -e "$marker" ]; then
+            [ -f "$marker" ] && [ "$(cat "$marker")" = agent-browser/v1 ] || fail "已有其他安装标记。"
+            owned=true
+          fi
+          if [ "$action" = remove ]; then
+            if ! "$owned"; then
+              [ ! -e "$file" ] || fail "缺少安装标记，已保留原文件。"
+              echo 未安装; exit 0
+            fi
+            rm -f "$file"
+            rm -f "$marker"
+            if [ -z "$(ls -A "$dir")" ]; then rmdir "$dir"; fi
+            echo 已卸载; exit 0
+          fi
+          [ -f "$source" ] || fail "未找到官方 skill 文件。"
+          [ ! -e "$file" ] || [ -f "$file" ] || fail "SKILL.md 不是普通文件。"
+          if ! "$owned" && [ -f "$file" ]; then cmp -s "$source" "$file" || fail "同名 skill 属于其他安装，已保留。"; fi
+          mkdir -p "$dir"
+          tmp=$(mktemp "$dir/.agent-browser-skill-XXXXXXXX"); markNew=false
+          trap 'rc=$?; rm -f "$tmp"; if [ "$rc" -ne 0 ] && "$markNew"; then rm -f "$marker"; fi' 0
+          cp "$source" "$tmp"
+          if ! "$owned"; then (set -C; printf %s agent-browser/v1 > "$marker"); markNew=true; fi
+          mv -f "$tmp" "$file"
+          echo 已安装
+      - id: windows
+        when: {expr: 'inputs.platform == "windows"'}
+        value: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+          function Get-Entry($path) {
+            try { Get-Item -LiteralPath $path -Force } catch [Management.Automation.ItemNotFoundException] { $null }
+          }
+          try {
+            $dir = $request.dir; $file = Join-Path $dir SKILL.md; $marker = Join-Path $dir '.agent-browser-skill'
+            $root = Get-Entry $dir; $stub = Get-Entry $file; $tag = Get-Entry $marker
+            if ($root -and (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint))) { throw 'skill 路径不是普通目录。' }
+            foreach ($entry in $stub,$tag) {
+              if ($entry -and ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint))) { throw 'skill 文件或标记不是普通文件。' }
+            }
+            $owned = $tag -and ([IO.File]::ReadAllText($marker) -eq 'agent-browser/v1')
+            if ($tag -and !$owned) { throw '已有其他安装标记。' }
+            if ($request.remove) {
+              if (!$owned) {
+                if ($stub) { throw '缺少安装标记，已保留原文件。' }
+                '未安装'; exit 0
+              }
+              [IO.File]::Delete($file); [IO.File]::Delete($marker)
+              if ([IO.Directory]::GetFileSystemEntries($dir).Count -eq 0) { [IO.Directory]::Delete($dir) }
+              '已卸载'; exit 0
+            }
+            if (!$owned -and $stub -and (Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $request.source).Hash) { throw '同名 skill 属于其他安装，已保留。' }
+            [void][IO.Directory]::CreateDirectory($dir)
+            $tmp = Join-Path $dir ([IO.Path]::GetRandomFileName()); $markNew = $false
+            try {
+              [IO.File]::Copy($request.source, $tmp)
+              if (!$owned) {
+                $stream = [IO.File]::Open($marker, 'CreateNew')
+                try { $data = [Text.Encoding]::ASCII.GetBytes('agent-browser/v1'); $stream.Write($data,0,$data.Length) } finally { $stream.Dispose() }
+                $markNew = $true
+              }
+              if ($stub) { [IO.File]::Replace($tmp,$file,[NullString]::Value) } else { [IO.File]::Move($tmp,$file) }
+            } catch { if ($markNew) { [IO.File]::Delete($marker) }; throw }
+            finally { [IO.File]::Delete($tmp) }
+            '已安装'
+          } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+      - id: request
+        value: {dir: {expr: 'inputs.dir'}, source: {expr: 'inputs.source'}, remove: {expr: 'inputs.remove'}}
+      - id: ps
+        when: {expr: 'inputs.platform == "windows"'}
+        value: {expr: 'concat("$request = @''\n", toJson(steps.request), "\n''@ | ConvertFrom-Json\n", steps.windows)'}
+      - id: args
+        value:
+          windows: [-NoProfile, -NonInteractive, -EncodedCommand, {expr: 'if(inputs.platform == "windows", parseJson(toJson(encodeText(steps.ps, "UTF-16LE"))), null)'}]
+          unix: [-c, {expr: 'steps.unix'}, skill, {expr: 'inputs.dir'}, {expr: 'inputs.source'}, {expr: 'if(inputs.remove, "remove", "install")'}]
+      - id: run
+        use: runCommand
+        params: {command: {expr: 'if(inputs.platform == "windows", "powershell.exe", "sh")'}, args: {expr: 'if(inputs.platform == "windows", steps.args.windows, steps.args.unix)'}}
+    outputs:
+      ok: {expr: 'steps.run.exitCode == 0'}
+      message: {expr: 'concat(if(steps.run.exitCode == 0, "", "失败："), trim(concat(steps.run.stdout, steps.run.stderr)), "：", inputs.dir)'}
+
+  manageSkill:
+    inputs: [remove]
+    steps:
+      - id: home
+        when: {expr: '!inputs.remove'}
+        call: location
+        params: {mode: require}
+      - id: source
+        value: {expr: 'if(inputs.remove, "", pathJoin(steps.home.platform, steps.home.dir, "skills", "agent-browser", "SKILL.md"))'}
+      - id: targets
+        call: skillTargets
+        params: {remove: {expr: 'inputs.remove'}}
+      - id: first
+        when: {expr: 'listLength(steps.targets.paths) > 0'}
+        call: clientSkill
+        params: {platform: {expr: 'steps.targets.platform'}, dir: {expr: 'steps.targets.paths[0]'}, source: {expr: 'steps.source'}, remove: {expr: 'inputs.remove'}}
+      - id: second
+        when: {expr: 'listLength(steps.targets.paths) > 1'}
+        call: clientSkill
+        params: {platform: {expr: 'steps.targets.platform'}, dir: {expr: 'steps.targets.paths[1]'}, source: {expr: 'steps.source'}, remove: {expr: 'inputs.remove'}}
+      - id: third
+        when: {expr: 'listLength(steps.targets.paths) > 2'}
+        call: clientSkill
+        params: {platform: {expr: 'steps.targets.platform'}, dir: {expr: 'steps.targets.paths[2]'}, source: {expr: 'steps.source'}, remove: {expr: 'inputs.remove'}}
+      - id: fourth
+        when: {expr: 'listLength(steps.targets.paths) > 3'}
+        call: clientSkill
+        params: {platform: {expr: 'steps.targets.platform'}, dir: {expr: 'steps.targets.paths[3]'}, source: {expr: 'steps.source'}, remove: {expr: 'inputs.remove'}}
+      - id: results
+        value: [{expr: 'steps.first'}, {expr: 'steps.second'}, {expr: 'steps.third'}, {expr: 'steps.fourth'}]
+      - id: indexes
+        value: [0, 1, 2, 3]
+      - id: summary
+        value: {expr: 'join(map(filter(steps.indexes, i, i < listLength(steps.targets.paths)), i, concat(steps.targets.labels[i], "：", steps.results[i].message)), "\n")'}
+      - id: failed
+        when: {expr: '!any(steps.results, result, result.ok == true)'}
+        finish: {result: failed, message: {expr: 'steps.summary'}}
+      - id: done
+        finish: {result: success, message: {expr: 'steps.summary'}}
+
+functions:
+  - id: install
+    title: 安装 agent-browser
+    group: 安装管理
+    steps:
+      - {id: install, call: package, params: {action: install}}
+
+  - id: upgrade
+    title: 升级 agent-browser
+    group: 安装管理
+    steps:
+      - {id: upgrade, call: package, params: {action: upgrade}}
+
+  - id: status
+    title: 查看状态
+    group: 安装管理
+    steps:
+      - {id: home, call: location, params: {mode: status}}
+      - id: cli
+        use: commandExists
+        params: {command: {expr: 'steps.home.exe'}}
+      - id: version
+        when: {expr: 'steps.cli.exists'}
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: ["--version"]}
+      - id: path
+        use: commandExists
+        params: {command: agent-browser}
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat(if(!steps.home.hasFile, "未找到 agent-browser", concat(if(steps.home.managed, "", "外部安装："), if(steps.version.exitCode == 0, trim(steps.version.stdout), "无法读取版本"))),
+                "\n可执行文件：", steps.home.exe, "\n当前 PATH 中的命令：", coalesce(steps.path.path, "未找到"),
+                "\n", steps.home.browserSettings)
+
+  - id: setPath
+    title: 切换 agent-browser 安装目录
+    group: 安装管理
+    steps:
+      - {id: home, call: location, params: {mode: choose}}
+      - id: select
+        call: selectLocation
+        params: {home: {expr: 'steps.home'}}
+      - id: cli
+        use: commandExists
+        params: {command: agent-browser}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("当前安装目录：", steps.home.dir, if(steps.select.active, concat("\n", steps.home.label, " PATH 已优先登记此目录。", if(steps.cli.exists && !pathEquals(steps.home.platform, steps.cli.path, steps.home.exe), concat("\n当前 PATH 优先使用：", steps.cli.path), "请在新终端运行 agent-browser。")), "\n此目录没有可执行的 agent-browser。"))'}
+
+  - id: uninstall
+    title: 卸载 agent-browser
+    group: 安装管理
+    steps:
+      - {id: home, call: location, params: {mode: uninstall}}
+      - id: confirm
+        title: 确认卸载
+        fields:
+          - key: remove
+            title: {expr: 'concat("卸载 ", steps.home.exe, " 和安装目录内的 skill-data、skills/agent-browser 整个目录，并清理", steps.home.label, "范围的 AGENT_BROWSER_HOME 及其 PATH 引用？用户配置、浏览器缓存及客户端 skill 将保留。")'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
+      - id: begin
+        call: begin
+        params: {home: {expr: 'steps.home'}}
+      - id: register
+        call: registration
+        params: {home: {expr: 'steps.home'}, active: false, uninstall: true}
+      - id: other
+        value: {expr: 'if(steps.home.scope == "system", "user", "system")'}
+      - id: otherHome
+        use: getEnv
+        params: {name: AGENT_BROWSER_HOME, scope: {expr: 'steps.other'}}
+      - id: otherDir
+        when: {expr: 'coalesce(steps.otherHome.value, "") != ""'}
+        use: getPathInfo
+        params: {path: {expr: 'steps.otherHome.value'}}
+      - id: otherPath
+        use: getEnv
+        params: {name: PATH, scope: {expr: 'steps.other'}}
+      - id: inUse
+        when: {expr: 'pathEquals(steps.home.platform, steps.otherHome.value, steps.home.dir) || pathEquals(steps.home.platform, steps.otherDir.realPath, steps.home.real) || pathListContains(steps.home.platform, coalesce(steps.otherPath.rawValue, ""), steps.home.dir)'}
+        finish: {result: failed, message: {expr: 'if(steps.other == "system", "系统配置仍指向此安装，请先切走再卸载。", "当前账号的用户配置仍指向此安装，请先切走再卸载。")'}}
+      - id: stage
+        use: createTempDirectory
+        params: {parent: {expr: 'steps.home.dir'}}
+      - id: publish
+        call: deploy
+        params: {action: uninstall, home: {expr: 'steps.home'}, stage: {expr: 'steps.stage.path'}, runtime: {expr: 'steps.begin'}}
+      - id: release
+        use: deleteFile
+        params: {path: {expr: 'steps.begin.lock'}}
+      - id: done
+        finish: {result: success, message: 已卸载 agent-browser。}
+
+  - id: installBrowser
+    title: 安装浏览器内核
+    group: 浏览器管理
+    steps:
+      - {id: home, call: location, params: {mode: require}}
+      - id: install
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: [install]}
+      - id: failed
+        when: {expr: 'steps.install.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("Chrome for Testing 安装失败。\n", steps.install.stdout, steps.install.stderr)'}}
+      - id: done
+        finish: {result: success, message: Chrome for Testing 已就绪。}
+
+  - id: selectBrowser
+    title: 选择浏览器内核
+    group: 浏览器管理
+    steps:
+      - id: sys
+        use: getSystemInfo
+      - id: scope
+        value: {expr: 'if(steps.sys.isAdmin, "system", "user")'}
+      - id: label
+        value: {expr: 'if(steps.sys.isAdmin, "系统", "用户")'}
+      - id: pick
+        fields:
+          - key: mode
+            title: {expr: 'concat(steps.label, "范围使用的浏览器")'}
+            type: select
+            required: true
+            options:
+              - {label: 本机已有的 Chrome、Chromium 或 Edge, value: existing}
+              - {label: 恢复默认（清除此范围的浏览器路径和引擎设置）, value: default}
+      - id: home
+        when: {expr: 'steps.pick.mode == "existing"'}
+        call: location
+        params: {mode: require}
+      - id: select
+        when: {expr: 'steps.pick.mode == "existing"'}
+        fields:
+          - {key: file, title: 选择 Chrome、Chromium 或 Edge 可执行文件, type: file, mode: file, required: true}
+      - id: exe
+        when: {expr: 'steps.pick.mode == "existing"'}
+        use: commandExists
+        params: {command: {expr: 'steps.select.file'}}
+      - id: bad
+        when: {expr: 'steps.pick.mode == "existing" && !steps.exe.exists'}
+        finish: {result: failed, message: 所选文件无法执行。}
+      - id: access
+        when: {expr: 'steps.sys.isAdmin && steps.pick.mode == "existing"'}
+        use: checkPathAccess
+        params: {path: {expr: 'steps.exe.path'}, traverseFor: allUsers}
+      - id: private
+        when: {expr: 'steps.access.canTraverse == false || steps.access.canExecute == false'}
+        finish: {result: failed, message: 普通用户无法进入此目录或执行所选浏览器，请选择可共享的程序。}
+      - id: path
+        call: changeEnv
+        params: {name: AGENT_BROWSER_EXECUTABLE_PATH, scope: {expr: 'steps.scope'}, mode: set, value: {expr: 'steps.exe.path'}}
+      - id: engine
+        call: changeEnv
+        params: {name: AGENT_BROWSER_ENGINE, scope: {expr: 'steps.scope'}, mode: set, value: {expr: 'if(steps.pick.mode == "existing", "chrome", null)'}}
+      - id: done
+        finish: {result: success, message: {expr: 'if(steps.pick.mode == "existing", concat("已设置", steps.label, "范围的浏览器：", steps.exe.path, "（引擎 chrome）。"), concat("已清除", steps.label, "范围的浏览器路径和引擎设置。"))'}}
+
+  - id: installSkill
+    title: 安装 skill
+    group: Skill 管理
+    steps:
+      - {id: install, call: manageSkill, params: {remove: false}}
+
+  - id: uninstallSkill
+    title: 卸载 skill
+    group: Skill 管理
+    steps:
+      - {id: uninstall, call: manageSkill, params: {remove: true}}
+
+  - id: uninstallBrowser
+    title: 卸载浏览器内核
+    group: 浏览器管理
+    steps:
+      - id: sys
+        use: getSystemInfo
+      - id: cache
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.sys.platform, steps.sys.userHome, ".agent-browser", "browsers")'}}
+      - id: linked
+        when: {expr: 'steps.cache.exists && (steps.cache.type != "directory" || !pathEquals(steps.sys.platform, steps.cache.absolutePath, steps.cache.realPath))'}
+        finish: {result: failed, message: 浏览器缓存是链接或非普通目录，请手动核对。}
+      - id: dirs
+        when: {expr: 'steps.cache.exists'}
+        use: listDirectory
+        params: {path: {expr: 'steps.cache.absolutePath'}}
+      - id: versions
+        value: {expr: 'map(filter(toArray(steps.dirs.entries), e, e.type == "directory" && regexExtract(e.name, "^chrome-([0-9]+[.]){3}[0-9]+$") == e.name), e, e.name)'}
+      - id: empty
+        when: {expr: 'listLength(steps.versions) == 0'}
+        finish: {result: success, message: 未找到 agent-browser 下载的 Chrome for Testing。}
+      - id: pick
+        fields:
+          - {key: version, title: 选择要移除的 Chrome for Testing, type: select, required: true, options: {from: {expr: 'steps.versions'}}}
+      - id: unknown
+        when: {expr: '!any(steps.versions, version, version == steps.pick.version)'}
+        finish: {result: failed, message: 所选版本不在浏览器缓存列表中。}
+      - id: dir
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.sys.platform, steps.cache.absolutePath, steps.pick.version)'}}
+      - id: paths
+        value:
+          linux: chrome
+          windows: chrome.exe
+          macos: Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing
+      - id: executable
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.sys.platform, steps.dir.absolutePath, steps.paths[steps.sys.platform])'}}
+      - id: subdirs
+        value: {linux: chrome-linux64, windows: chrome-win64, macos: chrome-mac-arm64}
+      - id: nested
+        when: {expr: 'steps.executable.type != "file"'}
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.sys.platform, steps.dir.absolutePath, steps.subdirs[steps.sys.platform], steps.paths[steps.sys.platform])'}}
+      - id: intelMac
+        when: {expr: 'steps.sys.platform == "macos" && steps.executable.type != "file" && steps.nested.type != "file"'}
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.sys.platform, steps.dir.absolutePath, "chrome-mac-x64", steps.paths.macos)'}}
+      - id: invalid
+        when: {expr: 'steps.dir.type != "directory" || !pathEquals(steps.sys.platform, steps.dir.realPath, steps.dir.absolutePath) || (steps.executable.type != "file" && steps.nested.type != "file" && steps.intelMac.type != "file")'}
+        finish: {result: failed, message: 该版本目录中未找到官方安装布局的 Chrome 可执行文件，已保留目录。}
+      - id: confirm
+        title: 确认卸载浏览器
+        fields:
+          - key: remove
+            title: {expr: 'concat("删除同一用户的各套 agent-browser 共享的内核目录 ", steps.dir.absolutePath, "？其他版本、外部浏览器和会话数据将保留。")'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
+      - id: remove
+        use: deleteDirectory
+        params: {path: {expr: 'steps.dir.absolutePath'}, recursive: true}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已卸载 ", steps.pick.version, "。")'}}
