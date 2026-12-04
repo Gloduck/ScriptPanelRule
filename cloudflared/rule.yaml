@@ -313,6 +313,103 @@ templates:
         when: {expr: '!inputs.home.installed'}
         finish: {result: failed, message: {expr: 'concat("请先安装 Cloudflared，当前程序路径：", inputs.home.exe)'}}
 
+  release:
+    inputs: [home, current]
+    steps:
+      - id: platform
+        value: {expr: 'if(inputs.home.platform == "macos", "darwin", inputs.home.platform)'}
+      - id: archNames
+        value: {x64: amd64, x86: "386", aarch64: arm64}
+      - id: arch
+        value: {expr: 'coalesce(steps.archNames[inputs.home.architecture], inputs.home.architecture)'}
+      - id: name
+        value: {expr: 'concat("cloudflared-", steps.platform, "-", steps.arch, if(steps.platform == "windows", ".exe", if(steps.platform == "darwin", ".tgz", "")))'}
+      - id: latest
+        use: httpRequest
+        params:
+          method: HEAD
+          url: https://github.com/cloudflare/cloudflared/releases/latest
+          followRedirects: false
+      - id: version
+        value: {expr: 'regexExtract(coalesce(steps.latest.headers.Location, ""), "/releases/tag/([0-9]+[.][0-9]+[.][0-9]+)$", 1)'}
+      - id: noRelease
+        when: {expr: 'steps.version == null'}
+        finish: {result: failed, message: 无法从官方发布页获取最新版本。}
+      - id: versions
+        value: [{expr: 'inputs.current'}, {expr: 'steps.version'}]
+      - id: current
+        when: {expr: 'inputs.current != "" && first(sort(steps.versions, "desc", "version")) == inputs.current'}
+        finish: {result: success, message: {expr: 'concat("无需升级。当前版本：", inputs.current, "；官方最新版本：", steps.version, "。")'}}
+      - id: assets
+        use: httpRequest
+        params: {method: GET, url: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/expanded_assets/", steps.version)'}}
+      - id: asset
+        value: {expr: 'first(split(decodeText(steps.assets.body, "utf-8"), "</li>"), entry, contains(entry, concat("/releases/download/", steps.version, "/", steps.name, "\"")))'}
+      - id: digest
+        value: {expr: 'regexExtract(coalesce(steps.asset, ""), "sha256:([0-9a-f]{64})", 1)'}
+      - id: unavailable
+        when: {expr: 'steps.digest == null'}
+        finish: {result: failed, message: {expr: 'concat("未找到 ", steps.version, " 的安装包或 SHA-256：", steps.name)'}}
+      - id: packageUrl
+        value: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/download/", steps.version, "/", steps.name)'}
+    outputs:
+      version: {expr: 'steps.version'}
+      digest: {expr: 'steps.digest'}
+      name: {expr: 'steps.name'}
+      url: {expr: 'steps.packageUrl'}
+
+  downloadRelease:
+    inputs: [home, release, proxy, dir, archives]
+    steps:
+      - id: exe
+        value: {expr: 'pathJoin(inputs.home.platform, inputs.dir, executableName(inputs.home.platform, "cloudflared"))'}
+      - id: download
+        use: downloadFile
+        params:
+          url: {expr: 'if(inputs.proxy == "direct", inputs.release.url, concat("https://", inputs.proxy, "/", inputs.release.url))'}
+          name: {expr: 'if(inputs.home.platform == "macos", inputs.release.name, executableName(inputs.home.platform, "cloudflared"))'}
+          destination: {expr: 'if(inputs.home.platform == "macos", inputs.archives, inputs.dir)'}
+          sha256: {expr: 'inputs.release.digest'}
+      - id: undoDownload
+        rollbackFor: download
+        use: deleteFile
+        params: {path: {expr: 'steps.download.path'}}
+      - id: unpack
+        when: {expr: 'inputs.home.platform == "macos"'}
+        use: extractArchive
+        params: {path: {expr: 'steps.download.path'}, destination: {expr: 'inputs.dir'}}
+      - id: undoUnpack
+        rollbackFor: unpack
+        use: deleteFile
+        params: {path: {expr: 'steps.exe'}}
+      - id: executable
+        when: {expr: 'inputs.home.platform != "windows"'}
+        use: grantPathAccess
+        params: {path: {expr: 'steps.exe'}, to: owner, access: readExecute}
+      - id: versionCheck
+        use: runCommand
+        params: {command: {expr: 'steps.exe'}, args: ["--version"]}
+      - id: failed
+        when: {expr: 'steps.versionCheck.exitCode != 0 || regexExtract(trim(steps.versionCheck.stdout), "^cloudflared version ([^[:space:]]+)", 1) != inputs.release.version'}
+        finish: {result: failed, message: 下载的 Cloudflared 无法运行或版本与官方发布信息不符。}
+      - id: cleanPackage
+        when: {expr: 'inputs.home.platform == "macos"'}
+        use: deleteFile
+        params: {path: {expr: 'steps.download.path'}}
+    outputs:
+      path: {expr: 'steps.exe'}
+      version: {expr: 'trim(steps.versionCheck.stdout)'}
+
+  requireIdle:
+    inputs: [home]
+    steps:
+      - id: active
+        call: instances
+        params: {home: {expr: 'inputs.home'}, kind: all}
+      - id: busy
+        when: {expr: 'listLength(steps.active.rows) > 0'}
+        finish: {result: failed, message: 当前目录还有通过本规则启动的隧道，请先停止后再升级。}
+
 functions:
   - id: install
     group: 安装管理
@@ -341,77 +438,77 @@ functions:
               - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
               - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
               - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
-      - id: platform
-        value: {expr: 'if(steps.home.platform == "macos", "darwin", steps.home.platform)'}
-      - id: archNames
-        value: {x64: amd64, x86: "386", aarch64: arm64}
-      - id: arch
-        value: {expr: 'coalesce(steps.archNames[steps.home.architecture], steps.home.architecture)'}
-      - id: name
-        value: {expr: 'concat("cloudflared-", steps.platform, "-", steps.arch, if(steps.platform == "windows", ".exe", if(steps.platform == "darwin", ".tgz", "")))'}
-      # 官方 latest 跳转到具体 tag。校验值取自该 tag 下实际上传的安装包。
-      - id: latest
-        use: httpRequest
-        params:
-          method: HEAD
-          url: https://github.com/cloudflare/cloudflared/releases/latest
-          followRedirects: false
-      - id: version
-        value: {expr: 'regexExtract(coalesce(steps.latest.headers.Location, ""), "/releases/tag/([^/?#]+)$", 1)'}
-      - id: noRelease
-        when: {expr: 'steps.version == null'}
-        finish: {result: failed, message: 无法从官方发布页获取最新版本。}
-      - id: assets
-        use: httpRequest
-        params: {method: GET, url: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/expanded_assets/", steps.version)'}}
-      - id: asset
-        value: {expr: 'first(split(decodeText(steps.assets.body, "utf-8"), "</li>"), entry, contains(entry, concat("/releases/download/", steps.version, "/", steps.name, "\"")))'}
-      - id: digest
-        value: {expr: 'regexExtract(coalesce(steps.asset, ""), "sha256:([0-9a-f]{64})", 1)'}
-      - id: unavailable
-        when: {expr: 'steps.digest == null'}
-        finish: {result: failed, message: {expr: 'concat("未找到 ", steps.version, " 的安装包或 SHA-256：", steps.name)'}}
-      # 版本重定向与 SHA-256 直接向 GitHub 查询，只有公开的安装包经过所选代理。
-      - id: packageUrl
-        value: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/download/", steps.version, "/", steps.name)'}
-      - id: download
-        use: downloadFile
-        params:
-          url: {expr: 'if(steps.network.githubProxy == "direct", steps.packageUrl, concat("https://", steps.network.githubProxy, "/", steps.packageUrl))'}
-          name: {expr: 'if(steps.platform == "darwin", steps.name, executableName(steps.home.platform, "cloudflared"))'}
-          destination: {expr: 'if(steps.platform == "darwin", steps.home.state, steps.home.dir)'}
-          sha256: {expr: 'steps.digest'}
-      - id: undoDownload
-        rollbackFor: download
-        use: deleteFile
-        params: {path: {expr: 'steps.download.path'}}
-      - id: unpack
-        when: {expr: 'steps.platform == "darwin"'}
-        use: extractArchive
-        params: {path: {expr: 'steps.download.path'}, destination: {expr: 'steps.home.dir'}}
-      - id: undoUnpack
-        rollbackFor: unpack
-        use: deleteFile
-        params: {path: {expr: 'steps.home.exe'}}
-      - id: executable
-        when: {expr: 'steps.platform != "windows"'}
-        use: grantPathAccess
-        params: {path: {expr: 'steps.home.exe'}, to: owner, access: readExecute}
-      - id: versionCheck
-        use: runCommand
-        params: {command: {expr: 'steps.home.exe'}, args: ["--version"]}
-      - id: failed
-        when: {expr: 'steps.versionCheck.exitCode != 0'}
-        finish: {result: failed, message: Cloudflared 版本检查失败。}
-      - id: cleanPackage
-        when: {expr: 'steps.platform == "darwin"'}
-        use: deleteFile
-        params: {path: {expr: 'steps.download.path'}}
+      - id: release
+        call: release
+        params: {home: {expr: 'steps.home'}, current: ""}
+      - id: fetch
+        call: downloadRelease
+        params: {home: {expr: 'steps.home'}, release: {expr: 'steps.release'}, proxy: {expr: 'steps.network.githubProxy'}, dir: {expr: 'steps.home.dir'}, archives: {expr: 'steps.home.state'}}
       - id: save
         call: saveLocation
         params: {home: {expr: 'steps.home'}}
       - id: done
-        finish: {result: success, message: {expr: 'concat(trim(steps.versionCheck.stdout), "\n安装目录：", steps.home.dir, "\n可执行文件：", steps.home.exe)'}}
+        finish: {result: success, message: {expr: 'concat(steps.fetch.version, "\n安装目录：", steps.home.dir, "\n可执行文件：", steps.home.exe)'}}
+
+  - id: upgrade
+    group: 安装管理
+    title: 升级 Cloudflared
+    steps:
+      - {id: home, call: location, params: {mode: current}}
+      - {id: installed, call: requireInstalled, params: {home: {expr: 'steps.home'}}}
+      - {id: idle, call: requireIdle, params: {home: {expr: 'steps.home'}}}
+      - id: command
+        use: commandExists
+        params: {command: {expr: 'steps.home.exe'}}
+      - id: invalid
+        when: {expr: '!steps.command.exists'}
+        finish: {result: failed, message: 当前目录中的 Cloudflared 文件无法执行。}
+      - id: current
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: ["--version"]}
+      - id: version
+        value: {expr: 'regexExtract(trim(steps.current.stdout), "^cloudflared version ([0-9]+[.][0-9]+[.][0-9]+)([[:space:]]|$)", 1)'}
+      - id: unknown
+        when: {expr: 'steps.current.exitCode != 0 || steps.version == null'}
+        finish: {result: failed, message: 无法识别当前 Cloudflared 版本，已保留原程序。}
+      - id: release
+        call: release
+        params: {home: {expr: 'steps.home'}, current: {expr: 'steps.version'}}
+      - id: network
+        fields:
+          - key: githubProxy
+            title: GitHub 下载代理
+            type: select
+            required: true
+            default: direct
+            options:
+              - {label: 直连, value: direct}
+              - {label: 主站 IPv4（gh-proxy.org）, value: gh-proxy.org}
+              - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
+              - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
+              - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
+      - id: work
+        use: createTempDirectory
+        params: {parent: {expr: 'steps.home.dir'}}
+      - id: undoWork
+        rollbackFor: work
+        use: deleteDirectory
+        params: {path: {expr: 'steps.work.path'}, recursive: true}
+      - id: fetch
+        call: downloadRelease
+        params: {home: {expr: 'steps.home'}, release: {expr: 'steps.release'}, proxy: {expr: 'steps.network.githubProxy'}, dir: {expr: 'steps.work.path'}, archives: {expr: 'steps.work.path'}}
+      - id: data
+        use: readFile
+        params: {path: {expr: 'steps.fetch.path'}}
+      - id: cleanup
+        use: deleteDirectory
+        params: {path: {expr: 'steps.work.path'}, recursive: true}
+      - {id: stillIdle, call: requireIdle, params: {home: {expr: 'steps.home'}}}
+      - id: replace
+        use: updateFile
+        params: {path: {expr: 'steps.home.exe'}, content: {expr: 'steps.data.content'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已升级：", steps.fetch.version, "\n可执行文件：", steps.home.exe)'}}
 
   - id: status
     group: 安装管理
