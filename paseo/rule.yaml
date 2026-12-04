@@ -11,7 +11,7 @@ icon: |-
     <rect x="16" y="28" width="32" height="16" rx="7" ry="7" fill="#433873"/>
     <path fill="#A8F2D7" d="m23 30 6 6-6 6-3-3 3-3-3-3zm12 9h8v3h-8z"/>
   </svg>
-description: 管理 Paseo CLI、本机后台 daemon、Codex CLI 和 OpenCode。安装操作需要 npm 及全局安装权限。
+description: 管理 Paseo CLI、本机后台服务、Codex CLI 和 OpenCode。安装操作需要 npm 及全局安装权限。
 platforms: [windows, macos, linux]
 
 templates:
@@ -149,7 +149,7 @@ templates:
         when: {expr: 'steps.status.exitCode != 0'}
         finish:
           result: failed
-          message: {expr: 'concat("查询 Paseo 状态失败：", steps.home.path, "\n", steps.status.stderr)'}
+          message: {expr: 'concat("查询 Paseo 服务状态失败：", steps.home.path, "\n", steps.status.stderr)'}
       - id: state
         value: {expr: 'parseJson(steps.status.stdout)'}
       - id: localStates
@@ -158,7 +158,7 @@ templates:
         when: {expr: '!any(steps.localStates, state, state == steps.state.localDaemon)'}
         finish:
           result: failed
-          message: {expr: 'concat("CLI 没有返回本机 daemon 状态，数据目录：", steps.home.path)'}
+          message: {expr: 'concat("Paseo CLI 没有返回本机服务状态，数据目录：", steps.home.path)'}
       - id: pidFile
         when: {expr: 'steps.state.localDaemon == "stopped"'}
         use: getPathInfo
@@ -191,7 +191,7 @@ templates:
         when: {expr: 'steps.pidFile.realPath != null && steps.heartbeat.exitCode != 0'}
         finish:
           result: failed
-          message: 无法核实所选数据目录中的 Paseo PID 记录。
+          message: 无法核实所选数据目录中的 Paseo 服务 PID 记录。
     outputs:
       localDaemon: {expr: 'steps.state.localDaemon'}
       connectedDaemon: {expr: 'steps.state.connectedDaemon'}
@@ -335,7 +335,7 @@ templates:
         when: {expr: 'steps.status.uncertain'}
         finish:
           result: failed
-          message: {expr: 'concat("Paseo 仍有近期心跳，但当前进程无法确认运行状态。请从启动该实例的用户环境管理：", steps.status.home)'}
+          message: {expr: 'concat("Paseo 服务仍有近期心跳，但当前进程无法确认运行状态。请从启动该实例的用户环境管理：", steps.status.home)'}
     outputs:
       localDaemon: {expr: 'steps.status.localDaemon'}
       desktopManaged: {expr: 'steps.status.desktopManaged'}
@@ -367,7 +367,7 @@ templates:
         params: {command: {expr: 'inputs.command'}}
       - id: present
         when: {expr: 'steps.cli.exists'}
-        finish: {result: success, message: {expr: 'concat("已找到 ", inputs.label, " CLI，需要更新时请选择升级。")'}}
+        finish: {result: success, message: {expr: 'concat("已找到 ", inputs.label, "，需要更新时请选择升级。")'}}
       - id: package
         call: installAndReadVersion
         params: {command: {expr: 'inputs.command'}, package: {expr: 'inputs.package'}}
@@ -377,16 +377,16 @@ templates:
 functions:
   # 全局安装 @getpaseo/cli；已有 paseo 命令时提示从升级入口更新。
   - id: installPaseo
-    group: Paseo
+    group: 安装管理
     title: 安装 Paseo CLI
     steps:
       - id: install
         call: installNpmCli
-        params: {command: paseo, package: "@getpaseo/cli@latest", label: Paseo}
+        params: {command: paseo, package: "@getpaseo/cli@latest", label: Paseo CLI}
 
   # 核对全局包和实例归属，按需停止本机 daemon 后移除 CLI，保留数据目录。
   - id: uninstallPaseo
-    group: Paseo
+    group: 安装管理
     title: 卸载 Paseo CLI
     steps:
       - id: npm
@@ -402,7 +402,7 @@ functions:
         when: {expr: 'steps.state.desktopManaged == true'}
         finish:
           result: failed
-          message: "请先在 Paseo Desktop 中停用它管理的 daemon，再管理 CLI。"
+          message: "请先在 Paseo Desktop 中停止它管理的服务。"
       - id: stop
         when: {expr: 'steps.state.localDaemon != "stopped"'}
         call: checkedCommand
@@ -421,7 +421,7 @@ functions:
 
   # 升级前按需停服并保留终端，升级后恢复原先运行的 daemon；升级失败时尝试重新启动。
   - id: upgradePaseo
-    group: Paseo
+    group: 安装管理
     title: 升级 Paseo CLI
     steps:
       - id: npm
@@ -437,7 +437,7 @@ functions:
         when: {expr: 'steps.state.desktopManaged == true'}
         finish:
           result: failed
-          message: "请先在 Paseo Desktop 中停用它管理的 daemon，再管理 CLI。"
+          message: "请先在 Paseo Desktop 中停止它管理的服务。"
       - id: stop
         when: {expr: 'steps.state.localDaemon != "stopped"'}
         call: checkedCommand
@@ -462,11 +462,11 @@ functions:
       - id: done
         finish:
           result: success
-          message: {expr: 'concat("Paseo 版本：", steps.upgrade.version)'}
+          message: {expr: 'concat("Paseo CLI 版本：", steps.upgrade.version)'}
 
   # 保存后续 Paseo 操作使用的数据目录；留空或选回默认目录会清除记录，数据迁移由用户处理。
   - id: setPaseoHome
-    group: Paseo
+    group: Paseo 配置
     title: 修改 Paseo 数据目录
     steps:
       - id: home
@@ -497,8 +497,8 @@ functions:
 
   # 汇总 CLI 版本、本机 daemon、连接及配置状态；可用时补充进程树资源和 Agent 数量。
   - id: statusPaseo
-    group: Paseo
-    title: 查看 Paseo 状态
+    group: 服务管理
+    title: 查看 Paseo 服务状态
     steps:
       - id: cli
         use: commandExists
@@ -546,25 +546,25 @@ functions:
                 encoding: 'utf8', windowsHide: true, timeout: 4500, maxBuffer: 8388608, ...opts
               });
               show('Paseo CLI', version + ' | ' + executable);
-              for (const [name, binary] of [['codex', codex], ['opencode', opencode]]) {
-                if (!binary) { show(name, '未安装'); continue; }
+              for (const [name, binary, label] of [['codex', codex, 'Codex CLI'], ['opencode', opencode, 'OpenCode']]) {
+                if (!binary) { show(label, '未安装'); continue; }
                 const result = process.platform === 'win32'
                   ? run('cmd.exe', ['/d', '/c', name + ' --version'])
                   : run(binary, ['--version']);
                 const number = /^\s*(?:(?:codex(?:-cli)?|opencode)\s+)?v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)\s*$/im
                   .exec((result.stdout || '') + '\n' + (result.stderr || ''))?.[1];
-                show(name, (result.status === 0 && number || '版本未知') + ' | ' + binary);
+                show(label, (result.status === 0 && number || '版本未知') + ' | ' + binary);
               }
               show('数据目录', home);
               if (uncertain === 'true') {
-                show('本机 daemon', '未确认运行（CLI 返回 stopped，PID 记录有近期心跳；请在启动实例的用户及进程环境中核对）');
+                show('Paseo 服务', '未确认运行（CLI 返回 stopped，PID 记录有近期心跳；请在启动实例的用户及进程环境中核对）');
               } else {
                 const local = { running: '运行中', stopped: '已停止', not_ready: '尚未就绪' };
-                show('本机 daemon', local[s.localDaemon] || s.localDaemon);
+                show('Paseo 服务', local[s.localDaemon] || s.localDaemon);
               }
               show('连接状态', s.connectedDaemon || '未知');
               if (s.note) show('连接说明', s.note);
-              if (s.daemonVersion) show('daemon 版本', s.daemonVersion);
+              if (s.daemonVersion) show('服务版本', s.daemonVersion);
               if (s.pid || s.workerPid) show('PID', '主管 ' + (s.pid || '未知') + '，工作进程 ' + (s.workerPid || '未知'));
               if (s.startedAt) show('启动时间', s.startedAt);
               if (s.desktopManaged) show('管理方式', 'Paseo Desktop');
@@ -632,7 +632,7 @@ functions:
         when: {expr: 'steps.details.exitCode != 0'}
         finish:
           result: failed
-          message: {expr: 'concat("读取 Paseo 状态详情失败。\n", steps.details.stderr)'}
+          message: {expr: 'concat("读取 Paseo 服务状态详情失败。\n", steps.details.stderr)'}
       - id: done
         finish:
           result: success
@@ -640,8 +640,8 @@ functions:
 
   # 确认实例状态后，启动所选数据目录对应的本机 daemon，并显示 CLI 返回的结果。
   - id: enablePaseo
-    group: Paseo
-    title: 启用 Paseo（启动本机 daemon）
+    group: 服务管理
+    title: 启动 Paseo 服务
     steps:
       - id: state
         call: localStateForChange
@@ -653,12 +653,12 @@ functions:
       - id: done
         finish:
           result: success
-          message: {expr: 'concat("本机 daemon 启动结果：", steps.start.stdout)'}
+          message: {expr: 'concat("Paseo 服务启动结果：", steps.start.stdout)'}
 
   # 停止所选目录中的 daemon；若由 Paseo Desktop 管理，则提示在 Desktop 中操作。
   - id: disablePaseo
-    group: Paseo
-    title: 停用 Paseo（停止本机 daemon）
+    group: 服务管理
+    title: 停止 Paseo 服务
     steps:
       - id: state
         call: localStateForChange
@@ -666,12 +666,12 @@ functions:
         when: {expr: 'steps.state.localDaemon == "stopped"'}
         finish:
           result: success
-          message: "本机 daemon 已停止"
+          message: "Paseo 服务已停止"
       - id: desktop
         when: {expr: 'steps.state.desktopManaged == true'}
         finish:
           result: failed
-          message: "请先在 Paseo Desktop 中停用它管理的 daemon，再管理 CLI。"
+          message: "请先在 Paseo Desktop 中停止它管理的服务。"
       - id: stop
         call: checkedCommand
         params:
@@ -680,11 +680,11 @@ functions:
       - id: done
         finish:
           result: success
-          message: "本机 daemon 已停止"
+          message: "Paseo 服务已停止"
 
   # 校验单个 TCP 监听地址和端口，再由 Paseo 保存；已有套接字等配置可原样保留。
   - id: setPaseoListen
-    group: Paseo
+    group: Paseo 配置
     title: 设置 Paseo 监听地址
     steps:
       - id: current
@@ -725,7 +725,7 @@ functions:
 
   # 编辑 daemon 的 Host 允许列表；兼容旧域名配置、已有后缀规则和允许所有域名的实例。
   - id: setPaseoHostnames
-    group: Paseo
+    group: Paseo 配置
     title: 设置 Paseo 绑定域名
     steps:
       - id: current
@@ -775,7 +775,7 @@ functions:
 
   # 将用户选择的中继开关写入所选实例的 daemon.relay.enabled，并显示 CLI 的应用结果。
   - id: setPaseoRelay
-    group: Paseo
+    group: Paseo 配置
     title: 开启或关闭中继
     steps:
       - id: home
@@ -806,7 +806,7 @@ functions:
 
   # 生成可复制的命令，用户在 SSH、普通终端或 Windows PowerShell 中自行输入密码。
   - id: setPaseoPassword
-    group: Paseo
+    group: Paseo 配置
     title: 查看 Paseo 设置密码命令
     steps:
       - id: home
@@ -824,16 +824,16 @@ functions:
 
   # 全局安装 @openai/codex；已有 codex 命令时提示从升级入口更新。
   - id: installCodex
-    group: Codex
+    group: Codex CLI 管理
     title: 安装 Codex CLI
     steps:
       - id: install
         call: installNpmCli
-        params: {command: codex, package: "@openai/codex@latest", label: Codex}
+        params: {command: codex, package: "@openai/codex@latest", label: Codex CLI}
 
   # 从当前 npm 全局目录卸载 @openai/codex，保留用户配置。
   - id: uninstallCodex
-    group: Codex
+    group: Codex CLI 管理
     title: 卸载 Codex CLI
     steps:
       - id: npm
@@ -850,7 +850,7 @@ functions:
 
   # 确认当前 npm 已全局安装 @openai/codex，再升级到最新版并读取版本号。
   - id: upgradeCodex
-    group: Codex
+    group: Codex CLI 管理
     title: 升级 Codex CLI
     steps:
       - id: npm
@@ -866,13 +866,13 @@ functions:
       - id: done
         finish:
           result: success
-          message: {expr: 'concat("Codex 版本：", steps.upgrade.version)'}
+          message: {expr: 'concat("Codex CLI 版本：", steps.upgrade.version)'}
 
   # OpenCode 1/2 共用 opencode 命令。已有 npm 安装沿用对应版本线。
   # 全新安装：macOS/Linux 选 V2，Windows 选官方支持 npm 的 V1。
   # 本规则不接管通过独立二进制、安装脚本或其他包管理器安装的 OpenCode。
   - id: installOpenCode
-    group: OpenCode
+    group: OpenCode 管理
     title: 安装 OpenCode
     steps:
       - id: npm
@@ -887,7 +887,7 @@ functions:
         when: {expr: 'steps.cli.exists && !steps.packages.installed'}
         finish:
           result: failed
-          message: "当前 opencode 由其他安装方式提供，请使用原安装渠道管理。"
+          message: "当前 OpenCode 由其他安装方式提供，请使用原安装渠道管理。"
       - id: present
         when: {expr: 'steps.packages.installed'}
         finish:
@@ -903,7 +903,7 @@ functions:
 
   # 识别并卸载当前 npm 管理的 OpenCode 包；查无对应包时直接结束。
   - id: uninstallOpenCode
-    group: OpenCode
+    group: OpenCode 管理
     title: 卸载 OpenCode
     steps:
       - id: npm
@@ -927,7 +927,7 @@ functions:
 
   # 沿用已安装的 OpenCode 版本线升级，并读取升级后的 CLI 版本。
   - id: upgradeOpenCode
-    group: OpenCode
+    group: OpenCode 管理
     title: 升级 OpenCode
     steps:
       - id: npm
@@ -949,8 +949,8 @@ functions:
 
   # 显示 Codex CLI 的版本、命令路径和 config.toml 的位置及存在状态。
   - id: statusCodex
-    group: Codex
-    title: 查看 Codex 状态
+    group: Codex CLI 管理
+    title: 查看 Codex CLI 状态
     steps:
       - id: status
         call: agentStatus
@@ -960,8 +960,8 @@ functions:
 
   # 打开当前 Codex 的 config.toml 供编辑，提交后保存文本。
   - id: configCodex
-    group: Codex
-    title: 设置 Codex 配置
+    group: Codex CLI 管理
+    title: 编辑 Codex CLI 配置
     steps:
       - id: edit
         call: editAgentConfig
@@ -970,7 +970,7 @@ functions:
 
   # 显示 OpenCode CLI 的版本、命令路径和当前配置文件的位置及存在状态。
   - id: statusOpenCode
-    group: OpenCode
+    group: OpenCode 管理
     title: 查看 OpenCode 状态
     steps:
       - id: status
@@ -981,8 +981,8 @@ functions:
 
   # 打开当前 OpenCode 配置供编辑，保留 JSON 或 JSONC 原文中的排版和注释。
   - id: configOpenCode
-    group: OpenCode
-    title: 设置 OpenCode 配置
+    group: OpenCode 管理
+    title: 编辑 OpenCode 配置
     steps:
       - id: edit
         call: editAgentConfig

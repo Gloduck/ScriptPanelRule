@@ -1,5 +1,5 @@
 id: java-env
-title: Java 环境管理
+title: JDK 环境管理
 icon: |-
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
     <rect x="2" y="2" width="60" height="60" rx="14" ry="14" fill="#224961"/>
@@ -116,7 +116,7 @@ templates:
         when: {expr: '!steps.java.exists || !steps.javac.exists'}
         finish:
           result: failed
-          message: 非法的JDK目录。
+          message: 所选目录不是有效的 JDK 目录。
     outputs:
       java: {expr: 'steps.java.path'}
       javac: {expr: 'steps.javac.path'}
@@ -254,6 +254,7 @@ templates:
 
 functions:
   - id: install
+    group: 安装管理
     title: 安装 JDK
     steps:
       - id: system  # 读取平台、架构和管理员身份
@@ -280,7 +281,7 @@ functions:
         when: {expr: 'steps.envAccess.readable && steps.envAccess.writable'}
         fields:
           - key: writeEnv
-            title: {expr: 'if(steps.system.isAdmin, "设置系统级 Java 环境变量", "设置当前用户的 Java 环境变量")'}
+            title: {expr: 'if(steps.system.isAdmin, "设置系统级 JDK 环境变量", "设置当前用户的 JDK 环境变量")'}
             type: bool
             default: false
       - id: packages  # 查询适合本机的发行包
@@ -435,10 +436,11 @@ functions:
       - id: done  # 显示已配置的 JDK 路径
         finish:
           result: success
-          message: {expr: 'concat("已安装并设置 Java 环境变量：", steps.home)'}
+          message: {expr: 'concat("已安装 JDK 并配置环境变量：", steps.home)'}
 
   - id: current
-    title: 查看当前 Java 版本
+    group: 安装管理
+    title: 查看当前版本
     steps:
       - id: java  # 查找当前 PATH 中的 java
         use: commandExists
@@ -472,11 +474,12 @@ functions:
           result: success
           message:
             expr: >-
-              concat("Java 版本：", coalesce(steps.versionNumber, "未识别"),
+              concat("当前版本：", coalesce(steps.versionNumber, "未识别"),
               "\n执行路径：", steps.java.path)
 
   - id: switch
-    title: 切换 Java 版本
+    group: 安装管理
+    title: 切换 JDK 版本
     steps:
       - id: system  # 读取平台和管理员身份
         use: getSystemInfo
@@ -544,9 +547,10 @@ functions:
       - id: done  # 显示切换后的 JDK 路径
         finish:
           result: success
-          message: {expr: 'concat(if(steps.system.isAdmin, "已设置系统级 Java 环境变量：", "已设置当前用户的 Java 环境变量："), steps.pick.home)'}
+          message: {expr: 'concat(if(steps.system.isAdmin, "已设置系统级 JDK 环境变量：", "已设置当前用户的 JDK 环境变量："), steps.pick.home)'}
 
   - id: uninstall
+    group: 安装管理
     title: 卸载指定 JDK
     steps:
       - id: system  # 读取平台和管理员身份
@@ -585,7 +589,7 @@ functions:
         when: {expr: '!steps.envAccess.readable'}
         finish:
           result: failed
-          message: {expr: 'if(steps.system.isAdmin, "无法读取系统级 Java 环境变量，无法卸载 JDK。", "无法读取当前用户的 Java 环境变量，无法卸载 JDK。")'}
+          message: {expr: 'if(steps.system.isAdmin, "无法读取系统级 JDK 环境变量，无法卸载 JDK。", "无法读取当前用户的 JDK 环境变量，无法卸载 JDK。")'}
       - id: otherScope  # 确定还需检查的另一个范围
         value: {expr: 'if(steps.scope == "user", "system", "user")'}
       - id: otherJavaHome  # 读取另一范围的 JAVA_HOME

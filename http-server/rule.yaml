@@ -8,7 +8,7 @@ icon: |-
     <path fill="#FFF0CB" d="M12 25h40v11a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4z"/>
     <path fill="#A6F1DD" d="M30 40h4v4h14v5h2v5h-8v-5h2v-2H20v2h2v5h-8v-5h2v-5h14z"/>
   </svg>
-description: 通过本机 HTTP 地址浏览指定目录。自动发现当前用户启动的后台实例，可查看状态或选择关闭。
+description: 通过本机 HTTP 地址浏览指定目录。自动发现当前用户启动的后台实例，可查看状态或选择要停止的实例。
 platforms: [windows, linux]
 
 templates:
@@ -590,7 +590,8 @@ templates:
 
 functions:
   - id: start
-    title: 开启 HTTP 服务
+    group: 服务管理
+    title: 启动服务
     steps:
       - id: settings
         fields:
@@ -612,7 +613,8 @@ functions:
           directory: {expr: 'steps.settings.directory'}
 
   - id: stop
-    title: 关闭 HTTP 服务
+    group: 服务管理
+    title: 停止服务
     steps:
       - id: scan
         call: manage
@@ -631,7 +633,7 @@ functions:
         when: {expr: 'steps.count > 1'}
         fields:
           - key: instance
-            title: 选择要关闭的服务
+            title: 选择要停止的服务
             type: select
             required: true
             options:
@@ -646,7 +648,8 @@ functions:
           directory: ""
 
   - id: status
-    title: 查看 HTTP 服务状态
+    group: 服务管理
+    title: 查看状态
     steps:
       - id: manage
         call: manage
