@@ -1,5 +1,11 @@
 id: java-env
 title: Java 环境管理
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="14" ry="14" fill="#224961"/>
+    <path fill="#FFB56B" d="M24 24c-10-9 7-12 5-18 9 8-7 12-5 18zm10 0c-5-5 3-8 4-12 5 6-2 9-4 12z"/>
+    <path fill="#FFF2D9" d="M41 27h5a8 8 0 0 1 0 16h-6v-4h6a4 4 0 0 0 0-8h-5zM13 27h30v7a15 15 0 0 1-30 0zm0 24h34c-2 3-5 4-9 4H22c-4 0-7-1-9-4z"/>
+  </svg>
 description: 并行安装 OpenJDK（Temurin）和 GraalVM Community JDK，查看实际版本，切换已有 JDK，卸载所选安装。
 platforms: [windows, macos, linux]
 

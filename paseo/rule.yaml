@@ -3,6 +3,14 @@
 # OpenCode 包名：https://opencode.ai/docs/  https://opencode.ai/v1/docs/
 id: paseo
 title: Paseo 管理
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="14" ry="14" fill="#433873"/>
+    <path fill="#A8F2D7" d="M32 6q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8zM7 32h5v9H7zm45 0h5v9h-5z"/>
+    <path fill="#F5EFFF" d="M21 22h22a10 10 0 0 1 10 10v8a10 10 0 0 1-10 10H29l-9 6v-6a10 10 0 0 1-9-10v-8a10 10 0 0 1 10-10z"/>
+    <rect x="16" y="28" width="32" height="16" rx="7" ry="7" fill="#433873"/>
+    <path fill="#A8F2D7" d="m23 30 6 6-6 6-3-3 3-3-3-3zm12 9h8v3h-8z"/>
+  </svg>
 description: 管理 Paseo CLI、本机后台 daemon、Codex CLI 和 OpenCode。安装操作需要 npm 及全局安装权限。
 platforms: [windows, macos, linux]
 

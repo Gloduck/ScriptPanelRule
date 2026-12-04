@@ -1,5 +1,11 @@
 id: maven-env
 title: Maven 环境管理
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="14" ry="14" fill="#5F284E"/>
+    <path fill="#FFAF79" d="M15 47c0-13 7-27 19-33 6-3 12-4 18-4-1 7-3 13-7 18l-8 3 5 1-6 6-7 2 4 1c-5 4-11 6-18 6z"/>
+    <path fill="#FFF2D7" d="M52 10C37 22 25 37 14 54l-3-2C21 35 37 18 52 10z"/>
+  </svg>
 description: 按版本安装 Apache Maven，可选配置 MAVEN_HOME 和 PATH，查看当前版本或卸载指定版本。
 platforms: [windows, macos, linux]
 
