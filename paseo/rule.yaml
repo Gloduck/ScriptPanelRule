@@ -622,11 +622,11 @@ functions:
                   'CPU ' + cpu.toFixed(1) + '%，内存 ' + (rss / 1024).toFixed(1) + ' MiB' : '无法查询');
               }
               if (s.connectedDaemon === 'reachable') {
-                const args = ['ls', '--global', '--json', '--home', home];
                 // Windows 的 npm 启动脚本通过 Node 入口执行，目录始终作为独立参数传递。
-                const result = process.platform === 'win32' && /[.]cmd$/i.test(executable)
-                  ? run(process.execPath, [path.join(path.dirname(executable), 'node_modules', '@getpaseo', 'cli', 'bin', 'paseo'), ...args])
-                  : run(executable, args);
+                const runPaseo = (args, opts) => process.platform === 'win32' && /[.]cmd$/i.test(executable)
+                  ? run(process.execPath, [path.join(path.dirname(executable), 'node_modules', '@getpaseo', 'cli', 'bin', 'paseo'), ...args], opts)
+                  : run(executable, args, opts);
+                const result = runPaseo(['ls', '--global', '--json', '--home', home]);
                 let summary = '无法查询';
                 if (result.status === 0) {
                   try {
@@ -641,6 +641,16 @@ functions:
                   } catch {}
                 }
                 show('未归档 Agent', summary);
+                if (s.relay?.enabled === true && s.listen) {
+                  const pair = runPaseo(['daemon', 'pair', '--json', '--host', s.listen], {env: {...process.env, PASEO_HOME: home}});
+                  try {
+                    const uri = pair.status === 0 ? JSON.parse(pair.stdout).connectionUri : null;
+                    if (uri?.startsWith('relay://')) {
+                      const id = decodeURIComponent(new URL(uri).pathname.slice(1));
+                      if (!s.serverId || id === s.serverId) show('中继连接地址', uri);
+                    }
+                  } catch {}
+                }
               }
             - {expr: 'steps.state.json'}
             - {expr: 'coalesce(steps.version.number, "版本未知")'}
