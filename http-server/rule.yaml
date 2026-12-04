@@ -533,7 +533,8 @@ templates:
         use: createFile
         params:
           path: {expr: 'pathJoin(steps.system.platform, steps.temp.path, if(steps.windows, "manage_http_server.ps1", "manage_http_server.py"))'}
-          content: {expr: 'steps.scripts[steps.system.platform]'}
+          # Windows PowerShell 5.1 通过 BOM 识别 UTF-8，避免将中文注释和下一行连在一起。
+          content: {expr: 'if(steps.windows, concat("\uFEFF", steps.scripts.windows), steps.scripts.linux)'}
       - id: args
         value:
           windows:
