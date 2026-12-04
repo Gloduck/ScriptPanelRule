@@ -346,6 +346,19 @@ functions:
             steps.other.matchesHome || steps.other.fixedBin ||
             (steps.local.matchesHome && !steps.other.definesHome && (steps.other.homeBin || steps.other.alternateBin))
         finish: {result: failed, message: {expr: 'if(steps.system.isAdmin, "当前账号的用户级配置仍引用此 Maven，请先调整该配置。", "系统级配置仍引用此 Maven，请先调整该配置。")'}}
+      - id: confirm
+        title: 确认卸载
+        fields:
+          - key: remove
+            title:
+              expr: >-
+                concat("卸载 Maven ", steps.version, " 并删除整个目录 ", steps.pick.root, "（含目录内的配置）？同时清理",
+                  if(steps.system.isAdmin, "系统", "当前用户"), "环境变量中指向此版本的配置。")
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
       - id: work
         use: createTempDirectory
         params: {parent: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "..")'}}

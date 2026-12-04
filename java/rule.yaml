@@ -645,6 +645,19 @@ functions:
         finish:
           result: failed
           message: {expr: 'if(steps.otherScope == "system", "系统级环境变量仍指向所选 JDK，请先调整该配置再卸载。", "当前账号的用户级环境变量仍指向所选 JDK，请先调整该配置再卸载。")'}
+      - id: confirm
+        title: 确认卸载
+        fields:
+          - key: remove
+            title:
+              expr: >-
+                concat("卸载 JDK 并删除整个目录 ", steps.pick.root, "？同时清理", if(steps.system.isAdmin, "系统", "当前用户"),
+                  "环境变量中指向此 JDK 的配置。")
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
       - id: clean  # 清理本范围指向所选 JDK 的环境变量
         call: cleanJdk
         params:

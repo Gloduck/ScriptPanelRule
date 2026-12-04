@@ -49,6 +49,20 @@ templates:
           result: failed
           message: 未找到 npm。请先安装 npm 并加入当前 PATH。
 
+  confirmUninstall:
+    inputs: [prompt]
+    steps:
+      - id: form
+        title: 确认卸载
+        fields:
+          - key: remove
+            title: {expr: 'inputs.prompt'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.form.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
+
   # 运行指定 CLI 的 --version，从标准输出和错误输出中提取版本号。
   cliVersion:
     inputs: [name]
@@ -403,6 +417,13 @@ functions:
         finish:
           result: failed
           message: "请先在 Paseo Desktop 中停止它管理的服务。"
+      - id: confirm
+        call: confirmUninstall
+        params:
+          prompt:
+            expr: >-
+              concat("卸载 Paseo CLI 的 npm 全局包 @getpaseo/cli？",
+                if(steps.state.localDaemon == "stopped", "", "将先停止本机 Paseo 服务。"), "保留数据目录 ", steps.state.home, "。")
       - id: stop
         when: {expr: 'steps.state.localDaemon != "stopped"'}
         call: checkedCommand
@@ -838,6 +859,10 @@ functions:
     steps:
       - id: npm
         call: requireNpm
+      - id: confirm
+        call: confirmUninstall
+        params:
+          prompt: 卸载 Codex CLI 的 npm 全局包 @openai/codex？用户配置将保留。
       - id: remove
         call: checkedCommand
         params:
@@ -915,6 +940,10 @@ functions:
         finish:
           result: success
           message: "当前 npm 全局目录中没有 OpenCode。"
+      - id: confirm
+        call: confirmUninstall
+        params:
+          prompt: {expr: 'concat("卸载 OpenCode 的 npm 全局包 ", steps.packages.name, "？用户配置将保留。")'}
       - id: remove
         call: checkedCommand
         params:

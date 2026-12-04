@@ -680,6 +680,19 @@ functions:
         finish:
           result: failed
           message: 当前进程继承了这个 NODE_HOME，但本范围未配置它。请先调整外部启动配置，再从新会话卸载。
+      - id: confirm
+        title: 确认卸载
+        fields:
+          - key: remove
+            title:
+              expr: >-
+                concat("卸载 Node.js 并删除整个目录 ", steps.pick.root, "（含目录内的全局 npm 包）？同时清理",
+                  if(steps.system.isAdmin, "系统", "当前用户"), "环境变量中指向此版本的配置。")
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
       - id: clean  # 只清理本范围中指向目标的配置
         call: cleanNode
         params:
