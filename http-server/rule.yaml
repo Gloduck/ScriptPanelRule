@@ -48,8 +48,11 @@ templates:
             Start, stop or check a local static file server.
               .\manage_http_server.ps1 start -Port 8080 -Directory "C:\files"
               .\manage_http_server.ps1 stop
+              .\manage_http_server.ps1 discover
+              .\manage_http_server.ps1 stop -Instance "ID1,ID2"
               .\manage_http_server.ps1 status
               -Port       Start port (default: 8080), or optional filter for stop/status
+              -Instance   IDs from discover, comma-separated; omit to choose from the list
               -Directory  Folder to serve (required for start)
             '@
                 exit 0
@@ -243,9 +246,28 @@ templates:
                             Write-Output (ConvertTo-Json -InputObject $items -Compress)
                             return
                         }
+                        if ($Action -eq 'stop' -and !$Instance -and $items.Count) {
+                            for ($i = 0; $i -lt $items.Count; $i++) {
+                                Write-Host ('{0}. {1}' -f ($i + 1), $items[$i].label)
+                            }
+                            $choice = Read-Host 'Select server numbers (comma-separated)'
+                            if ([string]::IsNullOrWhiteSpace($choice)) { throw 'No servers selected.' }
+                            $selected = foreach ($entry in $choice.Split(',')) {
+                                $index = 0
+                                if (![int]::TryParse($entry, [ref]$index) -or $index -lt 1 -or $index -gt $items.Count) {
+                                    throw 'Invalid selection.'
+                                }
+                                $items[$index - 1].id
+                            }
+                            $Instance = $selected -join ','
+                        }
                         if ($Instance) {
-                            $items = @($items | Where-Object { $_.id -eq $Instance })
-                            if (!$items.Count) { Write-Output 'Selected HTTP server is no longer running'; return }
+                            $ids = @($Instance -split ',' | Select-Object -Unique)
+                            foreach ($id in $ids) {
+                                if ($id -notin $items.id) { Write-Output "Selected HTTP server is no longer running: $id" }
+                            }
+                            $items = @($items | Where-Object { $_.id -in $ids })
+                            if (!$items.Count) { return }
                         }
                         if (!$items.Count) {
                             if ($filterPort) { Write-Output "No managed HTTP server on port $Port" }
@@ -256,30 +278,24 @@ templates:
                             foreach ($item in $items) { Write-Output "Running: $($item.label)" }
                             return
                         }
-                        $index = 0
-                        if ($items.Count -gt 1) {
-                            for ($i = 0; $i -lt $items.Count; $i++) {
-                                Write-Host ('{0}. {1}' -f ($i + 1), $items[$i].label)
-                            }
-                            $choice = Read-Host 'Select a server by number'
-                            if (![int]::TryParse($choice, [ref]$index) -or $index -lt 1 -or $index -gt $items.Count) {
-                                throw 'Invalid selection.'
-                            }
-                            $index--
+                        $failed = $false
+                        foreach ($chosen in $items) {
+                            # 管道名含启动时的随机 ID，端口被复用后不会连接新实例。
+                            $client = [IO.Pipes.NamedPipeClientStream]::new('.', ($prefix + $chosen.id), 'InOut', 'Asynchronous')
+                            try {
+                                $client.Connect(1000)
+                                $reply = New-Object byte[] 1
+                                $read = $client.ReadAsync($reply, 0, 1)
+                                if (!$read.Wait(5000) -or $read.Result -ne 1 -or $reply[0] -ne 1) {
+                                    throw 'Server did not confirm shutdown.'
+                                }
+                                Write-Output "Stopped: $($chosen.label)"
+                            } catch {
+                                [Console]::Error.WriteLine("$($chosen.label): $($_.Exception.Message)")
+                                $failed = $true
+                            } finally { $client.Dispose() }
                         }
-                        $chosen = $items[$index]
-                        $pipeName = $prefix + $chosen.id
-                        $client = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, 'InOut', 'Asynchronous')
-                        try {
-                            try { $client.Connect(1000) }
-                            catch [TimeoutException] { throw 'Selected server is no longer available.' }
-                            $reply = New-Object byte[] 1
-                            $read = $client.ReadAsync($reply, 0, 1)
-                            if (!$read.Wait(5000) -or $read.Result -ne 1 -or $reply[0] -ne 1) {
-                                throw 'Server did not confirm shutdown.'
-                            }
-                            Write-Output "Stopped: $($chosen.label)"
-                        } finally { $client.Dispose() }
+                        if ($failed) { exit 1 }
                     }
                     default { throw 'Expected start, stop or status. Use -h for help.' }
                 }
@@ -428,7 +444,7 @@ templates:
                 parser = argparse.ArgumentParser(description=__doc__)
                 parser.add_argument("action", choices=("start", "stop", "status", "discover"))
                 parser.add_argument("--port", type=int, help="start port (default: 8080), or optional filter")
-                parser.add_argument("--instance", help=argparse.SUPPRESS)
+                parser.add_argument("--instance", help="comma-separated IDs from discover; otherwise stop prompts for list numbers")
                 parser.add_argument("--directory", help="folder to serve (required for start)")
                 args = parser.parse_args()
                 if args.port is not None and not 1 <= args.port <= 65535:
@@ -438,10 +454,22 @@ templates:
                     if args.action == "discover":
                         print(json.dumps(instances))
                         return
+                    if args.action == "stop" and not args.instance and instances:
+                        for number, item in enumerate(instances, 1):
+                            print("{}. {}".format(number, item["label"]), flush=True)
+                        try:
+                            choices = [int(n) for n in input("Select server numbers (comma-separated): ").split(",")]
+                        except (ValueError, EOFError):
+                            parser.error("select one or more servers by list number")
+                        if any(n < 1 or n > len(instances) for n in choices):
+                            parser.error("invalid selection")
+                        args.instance = ",".join(instances[n - 1]["id"] for n in choices)
                     if args.instance:
-                        instances = [item for item in instances if item["id"] == args.instance]
+                        selected = set(args.instance.split(","))
+                        instances = [item for item in instances if item["id"] in selected]
+                        for missing in sorted(selected - {item["id"] for item in instances}):
+                            print("Selected HTTP server is no longer running:", missing)
                         if not instances:
-                            print("Selected HTTP server is no longer running")
                             return
                     if not instances:
                         print("No managed HTTP server" + (" on port " + str(args.port) if args.port else ""))
@@ -450,21 +478,22 @@ templates:
                         for item in instances:
                             print("Running:", item["label"])
                         return
-                    index = 0
-                    if len(instances) > 1:
-                        for number, item in enumerate(instances, 1):
-                            print("{}. {}".format(number, item["label"]), flush=True)
+                    failed = False
+                    for item in instances:
+                        # 每个端口每次启动都有独立的套接字，只向所选 ID 发送停止请求。
                         try:
-                            index = int(input("Select a server by number: ")) - 1
-                        except (ValueError, EOFError):
-                            parser.error("select a server by its list number, or supply --port")
-                        if not 0 <= index < len(instances):
-                            parser.error("invalid selection")
-                    chosen = instances[index]
-                    reply = control_request(control_directory() / (chosen["id"] + ".sock"), b"stop")
-                    if reply != b"STOPPED\n":
-                        raise OSError("Selected server did not confirm shutdown")
-                    print("Stopped:", chosen["label"])
+                            reply = control_request(control_directory() / (item["id"] + ".sock"), b"stop")
+                            if reply is None:
+                                print("Selected HTTP server is no longer running:", item["id"])
+                            elif reply == b"STOPPED\n":
+                                print("Stopped:", item["label"])
+                            else:
+                                raise OSError("Server did not confirm shutdown")
+                        except OSError as error:
+                            print("{}: {}".format(item["label"], error), file=sys.stderr)
+                            failed = True
+                    if failed:
+                        sys.exit(1)
                     return
                 if args.port is None:
                     args.port = 8080
@@ -622,19 +651,16 @@ functions:
           action: discover
           target: ""
           directory: ""
-      - id: count
-        value: {expr: 'listLength(steps.scan.instances)'}
       - id: empty
-        when: {expr: 'steps.count == 0'}
+        when: {expr: 'listLength(steps.scan.instances) == 0'}
         finish:
           result: success
           message: 当前用户没有运行中的 HTTP 文件服务。
       - id: select
-        when: {expr: 'steps.count > 1'}
         fields:
-          - key: instance
-            title: 选择要停止的服务
-            type: select
+          - key: instances
+            title: 勾选要停止的实例
+            type: multiSelect
             required: true
             options:
               from: {expr: 'steps.scan.instances'}
@@ -644,7 +670,7 @@ functions:
         call: manage
         params:
           action: stop
-          target: {expr: 'if(steps.count == 1, steps.scan.instances[0].id, steps.select.instance)'}
+          target: {expr: 'join(steps.select.instances, ",")'}
           directory: ""
 
   - id: status
