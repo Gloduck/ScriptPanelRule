@@ -1,6 +1,12 @@
 # 本地管理隧道。程序、域名配置和凭据放在当前安装目录；用户配置目录保存安装目录记录及 Cloudflare API Token。
 id: cloudflared
 title: Cloudflared 隧道
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="14" ry="14" fill="#24354A"/>
+    <path fill="#FF9C4A" d="M18 45C5 45 4 26 18 25C21 10 40 8 46 23C60 24 61 45 47 45H41V37a9 9 0 0 0-18 0v8z"/>
+    <path fill="#FFE6B7" d="M19 45v-8a13 13 0 0 1 26 0v8h-4v-8a9 9 0 0 0-18 0v8zm15-9c-1 4-5 6-5 9s4 5 8 8H23c-3-4-3-7 0-10s8-4 11-7z"/>
+  </svg>
 description: 安装和管理 Cloudflared，临时分享 HTTP 服务或按域名运行独立隧道。
 platforms: [windows, macos, linux]
 
