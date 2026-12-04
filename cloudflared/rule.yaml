@@ -328,6 +328,19 @@ functions:
       - id: existing
         when: {expr: 'steps.home.installed'}
         finish: {result: success, message: {expr: 'concat("程序已存在。\n安装目录：", steps.home.dir, "\n可执行文件：", steps.home.exe)'}}
+      - id: network
+        fields:
+          - key: githubProxy
+            title: GitHub 下载代理
+            type: select
+            required: true
+            default: direct
+            options:
+              - {label: 直连, value: direct}
+              - {label: 主站 IPv4（gh-proxy.org）, value: gh-proxy.org}
+              - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
+              - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
+              - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
       - id: platform
         value: {expr: 'if(steps.home.platform == "macos", "darwin", steps.home.platform)'}
       - id: archNames
@@ -358,10 +371,13 @@ functions:
       - id: unavailable
         when: {expr: 'steps.digest == null'}
         finish: {result: failed, message: {expr: 'concat("未找到 ", steps.version, " 的安装包或 SHA-256：", steps.name)'}}
+      # 版本重定向与 SHA-256 直接向 GitHub 查询，只有公开的安装包经过所选代理。
+      - id: packageUrl
+        value: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/download/", steps.version, "/", steps.name)'}
       - id: download
         use: downloadFile
         params:
-          url: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/download/", steps.version, "/", steps.name)'}
+          url: {expr: 'if(steps.network.githubProxy == "direct", steps.packageUrl, concat("https://", steps.network.githubProxy, "/", steps.packageUrl))'}
           name: {expr: 'if(steps.platform == "darwin", steps.name, executableName(steps.home.platform, "cloudflared"))'}
           destination: {expr: 'if(steps.platform == "darwin", steps.home.state, steps.home.dir)'}
           sha256: {expr: 'steps.digest'}

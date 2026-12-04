@@ -354,6 +354,34 @@ functions:
           message: 获取所选 JDK 的下载信息失败
       - id: package  # 从响应中取出所选发行包
         value: {expr: 'parseJson(steps.details.body).result[0]'}
+      - id: publicAsset  # 仅匹配所选发行版的公开 GitHub Release 文件，查询参数不转给代理。
+        value:
+          expr: >-
+            regexExtract(coalesce(steps.package.direct_download_uri, ""),
+              concat("^https://github[.]com/", if(steps.form.distribution == "temurin", "adoptium/temurin[0-9]+-binaries", "graalvm/graalvm-ce-builds"),
+                "/releases/download/[A-Za-z0-9]([A-Za-z0-9._+-]|%2[Bb])*/[A-Za-z0-9]([A-Za-z0-9._+-]|%2[Bb])*$"))
+      - id: network
+        when: {expr: 'steps.publicAsset != null && steps.publicAsset == steps.package.direct_download_uri'}
+        fields:
+          - key: githubProxy
+            title: GitHub 下载代理
+            type: select
+            required: true
+            default: direct
+            options:
+              - {label: 直连, value: direct}
+              - {label: 主站 IPv4（gh-proxy.org）, value: gh-proxy.org}
+              - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
+              - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
+              - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
+      - id: useProxy
+        value: {expr: 'coalesce(steps.network.githubProxy, "direct") != "direct"'}
+      - id: digest  # 代理下载优先使用 Foojay 的 SHA-256，未提供时直接读取原始校验清单。
+        when: {expr: 'steps.useProxy && equalsIgnoreCase(coalesce(steps.package.checksum_type, ""), "sha256") && coalesce(steps.package.checksum, "") != ""'}
+        value: {expr: 'steps.package.checksum'}
+      - id: noChecksum
+        when: {expr: 'steps.useProxy && steps.digest == null && coalesce(steps.package.checksum_uri, "") == ""'}
+        finish: {result: failed, message: 所选 JDK 缺少 SHA-256 校验信息，请改用直连。}
       - id: work  # 在安装父目录下创建临时目录
         use: createTempDirectory
         params:
@@ -367,8 +395,12 @@ functions:
       - id: archive  # 下载并校验 JDK 压缩包
         use: downloadFile
         params:
-          url: {expr: 'steps.package.direct_download_uri'}
-          sha256Url: {expr: 'steps.package.checksum_uri'}
+          url:
+            expr: >-
+              if(steps.useProxy, concat("https://", steps.network.githubProxy, "/", steps.publicAsset),
+                steps.package.direct_download_uri)
+          sha256: {expr: 'steps.digest'}
+          sha256Url: {expr: 'if(steps.digest == null, steps.package.checksum_uri, null)'}
           destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "downloads")'}
       - id: unpack  # 解压 JDK 并去掉外层目录
         use: extractArchive
