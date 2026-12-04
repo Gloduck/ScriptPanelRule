@@ -295,8 +295,6 @@ functions:
         finish:
           result: failed
           message: 无法获取 Node.js 官方版本列表。
-      - id: releases  # 读取可选版本
-        value: {expr: 'parseJson(steps.index.body)'}
       - id: pick  # 选择版本和安装父目录
         fields:
           - key: version
@@ -304,9 +302,7 @@ functions:
             type: select
             required: true
             options:
-              from: {expr: 'steps.releases'}
-              labelKey: version
-              valueKey: version
+              from: {expr: 'map(parseJson(steps.index.body), release, release.version)'}
           - key: root
             title: 安装父目录（每个版本使用独立子目录）
             type: file
@@ -381,13 +377,10 @@ functions:
       - id: checksumLine  # 从清单中查找目标归档
         value:
           expr: >-
-            regexExtract(decodeText(steps.manifest.body, "utf-8"),
-              concat("^[[:xdigit:]]{64}[[:blank:]]+[*]?", steps.filename, "[[:space:]]*$"))
+            first(split(decodeText(steps.manifest.body, "utf-8"), "\n"), line,
+              regexExtract(line, "^[[:xdigit:]]{64}[[:blank:]]+[*]?([^*[:space:]]+)[[:space:]]*$", 1) == steps.filename)
       - id: unavailable  # 文件名必须与所选版本和平台完全相同
-        when:
-          expr: >-
-            steps.checksumLine == null ||
-            regexExtract(steps.checksumLine, "[[:blank:]]+[*]?([^[:space:]]+)[[:space:]]*$", 1) != steps.filename
+        when: {expr: 'steps.checksumLine == null'}
         finish:
           result: failed
           message: {expr: 'concat("该版本未提供本机可用的官方归档：", steps.filename)'}

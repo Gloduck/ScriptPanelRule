@@ -161,7 +161,7 @@ functions:
           method: GET
           url:
             expr: >-
-              concat("https://archive.apache.org/dist/maven/maven-", regexExtract(steps.pick.version, "^[0-9]+"),
+              concat("https://archive.apache.org/dist/maven/maven-", first(split(steps.pick.version, ".")),
                 "/", steps.pick.version, "/binaries/", steps.filename, ".sha512")
       - id: manifest
         value: {expr: 'coalesce(steps.archivedChecksum, steps.checksum)'}
@@ -311,7 +311,7 @@ functions:
         use: listDirectory
         params: {path: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "lib")'}}
       - id: missingCore
-        when: {expr: 'listLength(filter(steps.lib.entries, jar, jar.type == "file" && jar.name == concat("maven-core-", steps.version, ".jar"))) == 0'}
+        when: {expr: '!any(steps.lib.entries, jar, jar.type == "file" && jar.name == concat("maven-core-", steps.version, ".jar"))'}
         finish: {result: failed, message: 所选目录缺少与版本号匹配的 Maven 核心 JAR。}
       - id: access
         use: checkPathAccess

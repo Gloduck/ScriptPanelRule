@@ -592,14 +592,14 @@ functions:
         params:
           scope: {expr: 'steps.otherScope'}
           name: GRAALVM_HOME
+      - id: otherHomes
+        value: [{expr: 'steps.otherJavaHome.value'}, {expr: 'steps.otherGraalHome.value'}]
       - id: inUse  # macOS 也检查引用整个安装目录的设置
         when:
           expr: >-
-            pathEquals(steps.system.platform, steps.otherJavaHome.value, steps.home) ||
-            pathEquals(steps.system.platform, steps.otherGraalHome.value, steps.home) ||
-            (steps.system.platform == "macos" &&
-              (pathEquals("macos", steps.otherJavaHome.value, steps.pick.root) ||
-               pathEquals("macos", steps.otherGraalHome.value, steps.pick.root)))
+            any(steps.otherHomes, home,
+              pathEquals(steps.system.platform, home, steps.home) ||
+              (steps.system.platform == "macos" && pathEquals("macos", home, steps.pick.root)))
         finish:
           result: failed
           message: {expr: 'if(steps.otherScope == "system", "系统级环境变量仍指向所选 JDK，请先调整该配置再卸载。", "当前账号的用户级环境变量仍指向所选 JDK，请先调整该配置再卸载。")'}
