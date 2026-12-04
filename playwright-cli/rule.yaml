@@ -1,0 +1,520 @@
+id: playwright-cli
+title: Playwright CLI 管理
+description: 安装、升级或卸载 npm 全局包 @playwright/cli，查看命令状态，并向所选客户端安装官方 skill。
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="#183E38"/>
+    <rect x="10" y="14" width="44" height="35" rx="5" fill="#B1F0C5"/>
+    <path fill="#326A55" d="M10 22h44v-3a5 5 0 0 0-5-5H15a5 5 0 0 0-5 5z"/>
+    <path fill="#185241" d="M27 27v16l13-8z"/>
+  </svg>
+platforms: [windows, macos, linux]
+
+templates:
+  inventory:
+    steps:
+      - id: system
+        use: getSystemInfo
+      - id: node
+        use: commandExists
+        params: {command: node}
+      - id: version
+        when: {expr: 'steps.node.exists'}
+        use: runCommand
+        params: {command: {expr: 'steps.node.path'}, args: ["--version"]}
+      - id: major
+        when: {expr: 'steps.version.exitCode == 0'}
+        value: {expr: 'regexExtract(trim(steps.version.stdout), "^v([0-9]+)[.]", 1)'}
+      - id: npm
+        use: commandExists
+        params: {command: npm}
+      - id: root
+        when: {expr: 'steps.npm.exists'}
+        use: runCommand
+        params: {command: {expr: 'steps.npm.path'}, args: [root, "--global"]}
+      - id: packageDir
+        when: {expr: 'steps.root.exitCode == 0 && trim(steps.root.stdout) != ""'}
+        value: {expr: 'pathJoin(steps.system.platform, trim(steps.root.stdout), "@playwright", "cli")'}
+      - id: manifest
+        when: {expr: 'steps.packageDir != null'}
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.system.platform, steps.packageDir, "package.json")'}}
+      - id: data
+        when: {expr: 'steps.manifest.exists == true'}
+        use: readFile
+        params: {path: {expr: 'steps.manifest.absolutePath'}, encoding: UTF-8}
+      - id: package
+        when: {expr: 'steps.data != null'}
+        value: {expr: 'parseJson(steps.data.content)'}
+      - id: cli
+        use: commandExists
+        params: {command: playwright-cli}
+    outputs:
+      home: {expr: 'steps.system.userHome'}
+      platform: {expr: 'steps.system.platform'}
+      node: {expr: 'steps.node.path'}
+      nodeVersion: {expr: 'if(steps.version.exitCode == 0, trim(steps.version.stdout), null)'}
+      nodeReady: {expr: 'steps.major != null && toNumber(steps.major) >= 20'}
+      npm: {expr: 'steps.npm.path'}
+      packageDir: {expr: 'steps.packageDir'}
+      version: {expr: 'if(steps.package.name == "@playwright/cli", steps.package.version, null)'}
+      cli: {expr: 'steps.cli.path'}
+
+  requireNpm:
+    inputs: [state]
+    steps:
+      - id: missing
+        when: {expr: 'inputs.state.npm == null'}
+        finish: {result: failed, message: 在当前 PATH 中找不到 npm。}
+      - id: unusable
+        when: {expr: 'inputs.state.packageDir == null'}
+        finish: {result: failed, message: 无法通过 npm 获取当前全局安装目录，请检查 Node.js 和 npm。}
+
+  installPackage:
+    inputs: [upgrade]
+    steps:
+      - id: state
+        call: inventory
+      - id: needNode
+        when: {expr: '!steps.state.nodeReady'}
+        finish: {result: failed, message: 安装或升级 Playwright CLI 需要 Node.js 20 或更高版本，请先安装或切换 Node.js。}
+      - id: npm
+        call: requireNpm
+        params: {state: {expr: 'steps.state'}}
+      - id: present
+        when: {expr: '!inputs.upgrade && steps.state.version != null'}
+        finish: {result: success, message: {expr: 'concat("当前 npm 已安装 @playwright/cli ", steps.state.version, "。如需更新，请选择「升级 Playwright CLI」。")'}}
+      - id: missing
+        when: {expr: 'inputs.upgrade && steps.state.version == null'}
+        finish: {result: failed, message: 当前 npm 尚未全局安装 @playwright/cli，请先选择「安装 Playwright CLI」。}
+      - id: external
+        when: {expr: 'steps.state.version == null && steps.state.cli != null'}
+        finish: {result: failed, message: {expr: 'concat("PATH 中已有其他安装提供的 playwright-cli：", steps.state.cli, "。请先确认使用哪一套安装。")'}}
+      - id: install
+        use: runCommand
+        params: {command: {expr: 'steps.state.npm'}, args: [install, "--global", "@playwright/cli@latest"]}
+      - id: failed
+        when: {expr: 'steps.install.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("npm 安装失败。\n", steps.install.stderr, steps.install.stdout)'}}
+      - id: installed
+        call: inventory
+      - id: incomplete
+        when: {expr: 'steps.installed.version == null'}
+        finish: {result: failed, message: npm 已返回成功，但在当前全局目录中没有找到 @playwright/cli。}
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat(if(inputs.upgrade, "升级完成：", "安装完成："), "@playwright/cli ", steps.installed.version, "。\n",
+                if(steps.installed.cli == null, "当前 PATH 中找不到 playwright-cli，请将 npm 的全局命令目录加入 PATH。", steps.installed.cli),
+                if(inputs.upgrade, "\n如已使用 skill，请重新执行「安装 skill」同步版本。", ""))
+
+  browserCli:
+    steps:
+      - {id: state, call: inventory}
+      - id: needNode
+        when: {expr: '!steps.state.nodeReady'}
+        finish: {result: failed, message: 管理 Playwright 浏览器需要 Node.js 20 或更高版本。}
+      - id: missing
+        when: {expr: 'steps.state.version == null'}
+        finish: {result: failed, message: 请先通过当前 npm 全局安装 Playwright CLI。}
+    outputs:
+      node: {expr: 'steps.state.node'}
+      packageDir: {expr: 'steps.state.packageDir'}
+      cli: {expr: 'pathJoin(steps.state.platform, steps.state.packageDir, "playwright-cli.js")'}
+
+  skillTargets:
+    inputs: [remove]
+    steps:
+      - {id: sys, use: getSystemInfo}
+      - id: pick
+        fields:
+          - key: scope
+            title: skill 范围
+            type: select
+            required: true
+            value: user
+            options: [{label: 当前用户, value: user}, {label: 指定项目, value: project}]
+          - key: clients
+            title: {expr: 'if(inputs.remove, "从哪些客户端卸载 skill？", "向哪些客户端安装或更新 skill？")'}
+            type: multiSelect
+            required: true
+            options: [{label: Claude Code, value: claude}, {label: Codex, value: codex}, {label: GitHub Copilot, value: copilot}, {label: OpenCode, value: opencode}]
+      - id: project
+        when: {expr: 'steps.pick.scope == "project"'}
+        fields:
+          - {key: root, title: 项目目录, type: file, mode: directory, required: true}
+      - id: personal
+        value: {expr: 'steps.pick.scope == "user"'}
+      - id: root
+        value: {expr: 'if(steps.personal, steps.sys.userHome, steps.project.root)'}
+      - id: claude
+        when: {expr: 'steps.personal'}
+        use: getEnv
+        params: {name: CLAUDE_CONFIG_DIR, scope: run}
+      - id: xdg
+        when: {expr: 'steps.personal'}
+        use: getEnv
+        params: {name: XDG_CONFIG_HOME, scope: run}
+      - id: dirs
+        value:
+          claude: {expr: 'if(coalesce(steps.claude.value, "") != "", steps.claude.value, pathJoin(steps.sys.platform, steps.root, ".claude"))'}
+          codex: {expr: 'pathJoin(steps.sys.platform, steps.root, ".agents")'}
+          copilot: {expr: 'pathJoin(steps.sys.platform, steps.root, if(steps.personal, ".copilot", ".github"))'}
+          opencode: {expr: 'if(steps.personal, pathJoin(steps.sys.platform, if(coalesce(steps.xdg.value, "") != "", steps.xdg.value, pathJoin(steps.sys.platform, steps.root, ".config")), "opencode"), pathJoin(steps.sys.platform, steps.root, ".opencode"))'}
+      - id: labels
+        value: {claude: Claude Code, codex: Codex, copilot: GitHub Copilot, opencode: OpenCode}
+      - id: paths
+        value: {expr: 'map(steps.pick.clients, c, pathJoin(steps.sys.platform, steps.dirs[c], "skills", "playwright-cli"))'}
+      - id: targets
+        value: {expr: 'if(steps.sys.platform == "windows", map(distinct(map(steps.paths, p, toLower(p))), key, first(steps.paths, p, toLower(p) == key)), distinct(steps.paths))'}
+      - id: confirm
+        when: {expr: 'inputs.remove'}
+        title: 确认卸载 skill
+        fields:
+          - key: remove
+            title: {expr: 'concat("从以下目录移除本规则安装的 playwright-cli skill 文件？手动修改的已安装文件也会删除，自行新增的文件会保留。\n", join(steps.targets, "\n"))'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'inputs.remove && steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载 skill。}
+    outputs:
+      paths: {expr: 'steps.targets'}
+      labels: {expr: 'map(steps.targets, target, join(map(filter(steps.pick.clients, client, pathEquals(steps.sys.platform, target, pathJoin(steps.sys.platform, steps.dirs[client], "skills", "playwright-cli"))), client, steps.labels[client]), "、"))'}
+      platform: {expr: 'steps.sys.platform'}
+
+  manageSkill:
+    inputs: [remove]
+    steps:
+      - id: node
+        use: commandExists
+        params: {command: node}
+      - id: needNode
+        when: {expr: '!steps.node.exists'}
+        finish: {result: failed, message: 管理 Playwright CLI skill 需要 Node.js。}
+      - id: tools
+        when: {expr: '!inputs.remove'}
+        call: browserCli
+      - id: targets
+        call: skillTargets
+        params: {remove: {expr: 'inputs.remove'}}
+      - id: run
+        use: runCommand
+        params:
+          command: {expr: 'steps.node.path'}
+          args:
+            - -e
+            - |
+              const fs = require('node:fs'), path = require('node:path');
+              const [action, pkg, selected, clients] = process.argv.slice(1);
+              const labels = JSON.parse(clients);
+              const record = '.playwright-cli-files.json';
+              const stat = file => fs.lstatSync(file, {throwIfNoEntry: false});
+              function sourceFiles(dir, prefix = '') {
+                return fs.readdirSync(dir, {withFileTypes: true}).flatMap(entry => {
+                  const name = prefix + entry.name;
+                  if (entry.isFile()) return [name];
+                  if (entry.isDirectory()) return sourceFiles(path.join(dir, entry.name), name + '/');
+                  throw Error('官方 skill 中包含未支持的链接：' + name);
+                });
+              }
+              // 旧清单中的子目录可能已换成指向 skill 目录以外的链接。
+              function localFile(root, name) {
+                if (typeof name !== 'string' || /[\\:]/.test(name) || name.split('/').some(p => !p || p === '.' || p === '..'))
+                  throw Error('skill 文件清单含无效路径');
+                let parent = root;
+                for (const part of name.split('/').slice(0, -1)) {
+                  parent = path.join(parent, part);
+                  const info = stat(parent);
+                  if (info && !info.isDirectory()) throw Error('skill 子目录被替换：' + parent);
+                }
+                return path.join(root, name);
+              }
+              function removeTracked(root, names) {
+                const files = names.map(name => localFile(root, name));
+                const dirs = new Set();
+                for (const file of files) {
+                  if (stat(file)) fs.unlinkSync(file);
+                  for (let dir = path.dirname(file); dir !== root; dir = path.dirname(dir)) dirs.add(dir);
+                }
+                for (const dir of [...dirs].sort((a,b) => b.length-a.length))
+                  if (stat(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+              }
+              function manage(root) {
+                const info = stat(root);
+                if (info && !info.isDirectory()) throw Error('skill 路径不是普通目录：' + root);
+                const marker = path.join(root, record), meta = stat(marker);
+                if (meta && !meta.isFile()) throw Error('skill 安装清单无效：' + marker);
+                const previous = meta ? JSON.parse(fs.readFileSync(marker, 'utf8')) : [];
+                if (!Array.isArray(previous)) throw Error('skill 安装清单无效：' + marker);
+                if (action === 'remove') {
+                  if (!meta) {
+                    if (stat(path.join(root, 'SKILL.md'))) throw Error('缺少安装清单，已保留原文件。');
+                    return '未安装：' + root;
+                  }
+                  removeTracked(root, previous);
+                  fs.unlinkSync(marker);
+                  if (fs.readdirSync(root).length === 0) fs.rmdirSync(root);
+                  return '已卸载：' + root;
+                }
+                const source = path.join(pkg, 'skills', 'playwright-cli'), names = sourceFiles(source);
+                if (!names.includes('SKILL.md')) throw Error('官方 skill 缺少 SKILL.md');
+                const parent = path.dirname(root);
+                fs.mkdirSync(parent, {recursive: true});
+                const work = fs.mkdtempSync(path.join(parent, '.playwright-cli-'));
+                const next = path.join(work, 'new'), old = path.join(work, 'old');
+                try {
+                  if (info) fs.cpSync(root, next, {recursive: true, verbatimSymlinks: true});
+                  else fs.mkdirSync(next);
+                  removeTracked(next, previous);
+                  for (const name of names) {
+                    const dest = localFile(next, name), from = path.join(source, name);
+                    const existing = stat(dest);
+                    if (existing && (!existing.isFile() || !fs.readFileSync(dest).equals(fs.readFileSync(from))))
+                      throw Error('已有其他文件占用：' + path.join(root, name));
+                    fs.mkdirSync(path.dirname(dest), {recursive: true});
+                    fs.copyFileSync(from, dest);
+                  }
+                  fs.writeFileSync(path.join(next, record), JSON.stringify(names));
+                  if (info) fs.renameSync(root, old);
+                  try { fs.renameSync(next, root); }
+                  catch (error) { if (info) fs.renameSync(old, root); throw error; }
+                } catch (error) {
+                  if (!stat(old)) fs.rmSync(work, {recursive: true, force: true});
+                  throw error;
+                }
+                fs.rmSync(work, {recursive: true});
+                return '已安装：' + root;
+              }
+              let succeeded = 0;
+              for (const [index, root] of JSON.parse(selected).entries()) {
+                try { console.log(labels[index] + '：' + manage(root)); succeeded++; }
+                catch (error) { console.log(labels[index] + ' 失败：' + root + '：' + error.message); }
+              }
+              if (succeeded === 0) process.exitCode = 1;
+            - "--"
+            - {expr: 'if(inputs.remove, "remove", "install")'}
+            - {expr: 'coalesce(steps.tools.packageDir, "")'}
+            - {expr: 'toJson(steps.targets.paths)'}
+            - {expr: 'toJson(steps.targets.labels)'}
+      - id: failed
+        when: {expr: 'steps.run.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat(steps.run.stdout, steps.run.stderr)'}}
+      - id: done
+        finish: {result: success, message: {expr: 'trim(steps.run.stdout)'}}
+
+functions:
+  - id: install
+    title: 安装 Playwright CLI
+    group: 安装管理
+    steps:
+      - id: install
+        call: installPackage
+        params: {upgrade: false}
+
+  - id: upgrade
+    title: 升级 Playwright CLI
+    group: 安装管理
+    steps:
+      - id: upgrade
+        call: installPackage
+        params: {upgrade: true}
+
+  - id: status
+    title: 查看状态
+    group: 安装管理
+    steps:
+      - id: state
+        call: inventory
+      - id: cliVersion
+        when: {expr: 'steps.state.cli != null'}
+        use: runCommand
+        params: {command: {expr: 'steps.state.cli'}, args: ["--version"]}
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat("Node.js：", if(steps.state.node == null, "在 PATH 中未找到", coalesce(steps.state.nodeVersion, "无法读取版本")),
+                if(steps.state.nodeReady, "", "（安装或升级需要 20 或更高版本）"),
+                "\nnpm：", if(steps.state.npm == null, "在 PATH 中未找到",
+                  concat(steps.state.npm, if(steps.state.packageDir == null, "（无法读取全局目录）", ""))),
+                "\n当前 npm 全局包 @playwright/cli：", if(steps.state.packageDir == null, "无法查询", coalesce(steps.state.version, "未安装")),
+                "\nPATH 中的 playwright-cli：", if(steps.state.cli == null, "未找到", concat(steps.state.cli, "（",
+                  if(steps.cliVersion.exitCode == 0 && trim(steps.cliVersion.stdout) != "", trim(steps.cliVersion.stdout), "无法读取版本"), "）")))
+
+  - id: uninstall
+    title: 卸载 Playwright CLI
+    group: 安装管理
+    steps:
+      - id: state
+        call: inventory
+      - id: npm
+        call: requireNpm
+        params: {state: {expr: 'steps.state'}}
+      - id: missing
+        when: {expr: 'steps.state.version == null'}
+        finish: {result: success, message: 当前 npm 全局目录中没有 @playwright/cli。}
+      - id: confirm
+        title: 确认卸载
+        fields:
+          - key: remove
+            title: {expr: 'concat("卸载 npm 全局包 @playwright/cli ", steps.state.version, "（", steps.state.packageDir, "）？已安装的 skill 和浏览器将保留。")'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
+      - id: remove
+        use: runCommand
+        params: {command: {expr: 'steps.state.npm'}, args: [uninstall, "--global", "@playwright/cli"]}
+      - id: failed
+        when: {expr: 'steps.remove.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("npm 卸载失败。\n", steps.remove.stderr, steps.remove.stdout)'}}
+      - id: done
+        finish: {result: success, message: 已从当前 npm 全局目录卸载 @playwright/cli。}
+
+  - id: installSkill
+    title: 安装 skill
+    group: Skill 管理
+    steps:
+      - {id: install, call: manageSkill, params: {remove: false}}
+
+  - id: uninstallSkill
+    title: 卸载 skill
+    group: Skill 管理
+    steps:
+      - {id: uninstall, call: manageSkill, params: {remove: true}}
+
+  - id: browsers
+    title: 查看已安装的浏览器
+    group: 浏览器管理
+    steps:
+      - id: state
+        call: inventory
+      - id: system
+        when: {expr: 'steps.state.node != null'}
+        use: runCommand
+        params:
+          command: {expr: 'steps.state.node'}
+          args:
+            - -e
+            - |
+              const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+              const home = os.homedir(), win = process.platform === 'win32';
+              const browsers = [
+                ['Google Chrome', ['google-chrome', 'google-chrome-stable'], 'Google Chrome', 'Google/Chrome/Application/chrome.exe'],
+                ['Microsoft Edge', ['microsoft-edge', 'microsoft-edge-stable'], 'Microsoft Edge', 'Microsoft/Edge/Application/msedge.exe'],
+                ['Chromium', ['chromium', 'chromium-browser'], 'Chromium', 'Chromium/Application/chrome.exe'],
+                ['Firefox', ['firefox', 'firefox-esr'], 'Firefox', 'Mozilla Firefox/firefox.exe']
+              ];
+              if (process.platform === 'darwin') browsers.push(['Safari', [], 'Safari']);
+              const search = (process.env.PATH || '').split(path.delimiter).filter(p => path.isAbsolute(p));
+              for (const [name, commands, app, relative] of browsers) {
+                const files = [];
+                if (win) {
+                  for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean))
+                    files.push(path.join(base, relative));
+                } else if (process.platform === 'darwin') {
+                  for (const base of ['/Applications', path.join(home, 'Applications')])
+                    files.push(path.join(base, app + '.app', 'Contents', 'MacOS', app === 'Firefox' ? 'firefox' : app));
+                }
+                if (process.platform === 'linux') {
+                  const stable = {'Google Chrome': '/opt/google/chrome/chrome', 'Microsoft Edge': '/opt/microsoft/msedge/msedge', Chromium: '/snap/bin/chromium'};
+                  if (stable[name]) files.push(stable[name]);
+                }
+                for (const dir of search)
+                  for (const cmd of win ? (name === 'Chromium' ? ['chromium.exe'] : [path.basename(relative)]) : commands) files.push(path.join(dir, cmd));
+                const file = files.find(p => {
+                  try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; }
+                });
+                if (file) console.log(name + '：' + file);
+              }
+      - id: cached
+        when: {expr: 'steps.state.cli != null'}
+        use: runCommand
+        params: {command: {expr: 'steps.state.cli'}, args: [install-browser, "--list"]}
+      # 较早的 CLI 在首次安装浏览器前没有 .links 索引，--list 会返回 ENOENT。
+      - id: noCache
+        when: {expr: 'steps.cached != null && steps.cached.exitCode != 0'}
+        value: {expr: 'contains(concat(steps.cached.stderr, steps.cached.stdout), "ENOENT") && contains(concat(steps.cached.stderr, steps.cached.stdout), ".links")'}
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat("本机浏览器（系统 Firefox 和 Safari 不能替代 Playwright 专用版本）\n",
+                if(steps.system.exitCode != 0, "无法检测，请确认 Node.js 可用。",
+                  if(trim(steps.system.stdout) == "", "未发现", trim(steps.system.stdout))),
+                "\n\nPlaywright 管理的浏览器\n", if(steps.state.cli == null, "当前 PATH 中找不到 playwright-cli。",
+                  if(steps.cached.exitCode != 0, if(steps.noCache == true, "未发现", concat("查询失败。", steps.cached.stderr, steps.cached.stdout)),
+                    if(trim(steps.cached.stdout) == "", "未发现", trim(steps.cached.stdout)))))
+
+  - id: installBrowser
+    title: 安装 Playwright 浏览器
+    group: 浏览器管理
+    steps:
+      - {id: tools, call: browserCli}
+      - id: pick
+        fields:
+          - key: engine
+            title: 要安装的 Playwright 浏览器
+            type: select
+            required: true
+            options:
+              - {label: Chromium, value: chromium}
+              - {label: Firefox, value: firefox}
+              - {label: WebKit, value: webkit}
+      - id: install
+        use: runCommand
+        params: {command: {expr: 'steps.tools.node'}, args: [{expr: 'steps.tools.cli'}, install-browser, {expr: 'steps.pick.engine'}]}
+      - id: failed
+        when: {expr: 'steps.install.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("浏览器安装失败。\n", steps.install.stderr, steps.install.stdout)'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("Playwright 浏览器已就绪：", steps.pick.engine)'}}
+
+  - id: uninstallBrowser
+    title: 卸载 Playwright 浏览器
+    group: 浏览器管理
+    steps:
+      - {id: tools, call: browserCli}
+      - id: confirm
+        title: 确认卸载浏览器
+        fields:
+          - key: remove
+            title: {expr: 'concat("卸载 ", steps.tools.packageDir, " 使用的整组托管内核和依赖？其他 Playwright 安装仍引用的内核、系统浏览器和个人配置将保留。")'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
+      # npm 去重后，Playwright 依赖可能位于上一级 node_modules。
+      - id: entry
+        use: runCommand
+        params:
+          command: {expr: 'steps.tools.node'}
+          args:
+            - -e
+            - |
+              const path = require('node:path');
+              const meta = require.resolve('playwright/package.json', {paths: [process.argv[1]]});
+              console.log(path.join(path.dirname(meta), require(meta).bin.playwright));
+            - "--"
+            - {expr: 'steps.tools.packageDir'}
+      - id: missing
+        when: {expr: 'steps.entry.exitCode != 0'}
+        finish: {result: failed, message: 当前安装缺少 Playwright 的卸载命令，请检查 npm 包。}
+      - id: remove
+        use: runCommand
+        params: {command: {expr: 'steps.tools.node'}, args: [{expr: 'trim(steps.entry.stdout)'}, uninstall]}
+      - id: noCache
+        when: {expr: 'steps.remove.exitCode != 0'}
+        value: {expr: 'contains(concat(steps.remove.stderr, steps.remove.stdout), "ENOENT") && contains(concat(steps.remove.stderr, steps.remove.stdout), ".links")'}
+      - id: failed
+        when: {expr: 'steps.remove.exitCode != 0 && steps.noCache != true'}
+        finish: {result: failed, message: {expr: 'concat("卸载浏览器失败。\n", steps.remove.stderr, steps.remove.stdout)'}}
+      - id: done
+        finish: {result: success, message: {expr: 'if(steps.noCache == true, "未找到 Playwright 的浏览器安装记录。", "已清理当前 Playwright 安装独占的浏览器内核。")'}}
