@@ -514,20 +514,57 @@ templates:
               - -ExecutionPolicy
               - Bypass
               - -File
-              - &script {expr: 'steps.script.path'}
+              - {expr: 'steps.script.path'}
               - start
               - -Port
-              - &target {expr: 'inputs.target'}
+              - {expr: 'inputs.target'}
               - -Directory
-              - &dir {expr: 'inputs.directory'}
-            stop: [-NoProfile, -NonInteractive, -ExecutionPolicy, Bypass, -File, *script, stop, -Instance, *target]
-            status: &query [-NoProfile, -NonInteractive, -ExecutionPolicy, Bypass, -File, *script, {expr: 'inputs.action'}]
-            discover: *query
+              - {expr: 'inputs.directory'}
+            stop:
+              - -NoProfile
+              - -NonInteractive
+              - -ExecutionPolicy
+              - Bypass
+              - -File
+              - {expr: 'steps.script.path'}
+              - stop
+              - -Instance
+              - {expr: 'inputs.target'}
+            status:
+              - -NoProfile
+              - -NonInteractive
+              - -ExecutionPolicy
+              - Bypass
+              - -File
+              - {expr: 'steps.script.path'}
+              - {expr: 'inputs.action'}
+            discover:
+              - -NoProfile
+              - -NonInteractive
+              - -ExecutionPolicy
+              - Bypass
+              - -File
+              - {expr: 'steps.script.path'}
+              - {expr: 'inputs.action'}
           linux:
-            start: [*script, start, --port, *target, --directory, *dir]
-            stop: [*script, stop, --instance, *target]
-            status: &queryLinux [*script, {expr: 'inputs.action'}]
-            discover: *queryLinux
+            start:
+              - {expr: 'steps.script.path'}
+              - start
+              - --port
+              - {expr: 'inputs.target'}
+              - --directory
+              - {expr: 'inputs.directory'}
+            stop:
+              - {expr: 'steps.script.path'}
+              - stop
+              - --instance
+              - {expr: 'inputs.target'}
+            status:
+              - {expr: 'steps.script.path'}
+              - {expr: 'inputs.action'}
+            discover:
+              - {expr: 'steps.script.path'}
+              - {expr: 'inputs.action'}
       - id: run
         use: runCommand
         params:
