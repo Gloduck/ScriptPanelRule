@@ -1,0 +1,671 @@
+# 本地管理隧道。程序、域名配置和凭据放在当前安装目录；用户配置目录保存安装目录记录及 Cloudflare API Token。
+id: cloudflared
+title: Cloudflared 隧道
+description: 安装和管理 Cloudflared，临时分享 HTTP 服务或按域名运行独立隧道。
+platforms: [windows, macos, linux]
+
+templates:
+  settings:
+    steps:
+      - id: system
+        use: getSystemInfo
+      - id: dir
+        value: {expr: 'pathJoin(steps.system.platform, steps.system.userHome, ".cloudflared")'}
+    outputs:
+      dir: {expr: 'steps.dir'}
+      token: {expr: 'pathJoin(steps.system.platform, steps.dir, "api-token")'}
+      platform: {expr: 'steps.system.platform'}
+      architecture: {expr: 'steps.system.architecture'}
+
+  location:
+    inputs: [mode]
+    steps:
+      - id: settings
+        call: settings
+      - id: preference
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.settings.platform, steps.settings.dir, "install-dir")'}}
+      - id: saved
+        when: {expr: 'steps.preference.exists'}
+        use: readFile
+        params: {path: {expr: 'steps.preference.absolutePath'}, encoding: UTF-8}
+      - id: previous
+        value: {expr: 'trim(coalesce(steps.saved.content, ""))'}
+      - id: form
+        when: {expr: 'inputs.mode == "choose"'}
+        fields:
+          - key: directory
+            title: {expr: 'if(steps.previous == "", "选择 Cloudflared 的安装目录", concat("选择 Cloudflared 的安装目录（当前：", steps.previous, "）"))'}
+            type: file
+            mode: directory
+            required: true
+      - id: dir
+        value: {expr: 'if(inputs.mode == "choose", steps.form.directory, steps.previous)'}
+      - id: unconfigured
+        when: {expr: 'inputs.mode == "status" && steps.dir == ""'}
+        finish: {result: success, message: 尚未配置 Cloudflared 安装目录。}
+      - id: missing
+        when: {expr: 'steps.dir == ""'}
+        finish: {result: failed, message: 请先安装 Cloudflared 或选择已有安装目录。}
+      - id: exe
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.settings.platform, steps.dir, executableName(steps.settings.platform, "cloudflared"))'}}
+    outputs:
+      dir: {expr: 'steps.dir'}
+      settings: {expr: 'steps.settings.dir'}
+      preference: {expr: 'steps.preference.absolutePath'}
+      platform: {expr: 'steps.settings.platform'}
+      architecture: {expr: 'steps.settings.architecture'}
+      state: {expr: 'pathJoin(steps.settings.platform, steps.dir, ".cloudflared-runtime")'}
+      exe: {expr: 'steps.exe.absolutePath'}
+      installed: {expr: 'steps.exe.type == "file"'}
+
+  saveLocation:
+    inputs: [home]
+    steps:
+      - id: folder
+        use: createDirectory
+        params: {path: {expr: 'inputs.home.settings'}}
+      - id: save
+        use: createFile
+        params: {path: {expr: 'inputs.home.preference'}, content: {expr: 'inputs.home.dir'}, overwrite: true}
+
+  # 发现依据是当前用户、可执行文件和同一实例配对的 --pidfile / --logfile。
+  # 停止时重新核对类型、PID 和随机日志名；过期的 pidfile 不参与发现。
+  command:
+    inputs: [home, action, target]
+    steps:
+      - id: windows
+        value: {expr: 'inputs.home.platform == "windows"'}
+      - id: scripts
+        value:
+          unix: |
+            set -eu
+            case ${1:-} in -h|--help) echo 'Usage: cloudflared-manager ACTION DIR TARGET BANNER [ARGS...]'; exit;; esac
+            action=$1; root=$2; target=$3; banner=$4; shift 4
+            exe="$root/cloudflared"; state="$root/.cloudflared-runtime"
+            share_url() { sed -nE "s#.*$banner.*#\\1#p" "$1" 2>/dev/null | head -n 1; }
+            if [[ $action == list || $action == stop ]]; then
+              prefix="$exe tunnel --no-autoupdate --pidfile $state/"
+              table=$(ps -ww -U "$UID" -o pid=,args=)
+              while read -r pid cmd; do
+                [[ $cmd == "$prefix"* ]] || continue
+                rest=${cmd#"$prefix"}; marker=${rest%%.pid --logfile *}; log="$state/$marker"
+                [[ $marker =~ ^run-[A-Za-z0-9]{8}$ && $rest == "$marker.pid --logfile $log --config "* ]] || continue
+                if [[ -d /proc/$$ ]]; then [[ /proc/$pid/exe -ef $exe ]] || continue
+                else /usr/sbin/lsof -a -p "$pid" -d txt -- "$exe" >/dev/null 2>&1 || continue; fi
+                tail=${rest#"$marker.pid --logfile $log --config "}; ready=$(cat "$log.pid" 2>/dev/null || :); info=''
+                case $tail in
+                  "$state/quick.yml --url "*) kind=quick; label=${tail#"$state/quick.yml --url "}; [[ $ready != "$pid" ]] || info=$(share_url "$log");;
+                  "$root/"*" run") kind=fixed; label=${tail#"$root/"}; label=${label% run}; [[ $ready != "$pid" ]] || info=ready;;
+                  *) continue;;
+                esac
+                if [[ $action == list ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$pid" "$label" "$marker" "$kind" "$info"
+                elif [[ ,$target, == *",$kind:$pid:$marker,"* && $(ps -ww -p "$pid" -o args=) == "$cmd" ]]; then
+                  if kill "$pid"; then echo "$pid"; elif kill -0 "$pid" 2>/dev/null; then exit 1; fi
+                fi
+              done <<< "$table"
+              exit 0
+            fi
+            cd "$root"; umask 077
+            log=$(mktemp "$state/run-XXXXXXXX")
+            nohup "$exe" tunnel --no-autoupdate --pidfile "$log.pid" --logfile "$log" "$@" </dev/null >/dev/null 2>>"$log" &
+            pid=$!
+            for ((i=0; i<180; i++)); do
+              kill -0 "$pid" 2>/dev/null || break
+              if [[ -s $log.pid && $(cat "$log.pid") == "$pid" ]]; then
+                [[ $action == quick ]] || exit 0
+                url=$(share_url "$log"); [[ -z $url ]] || { echo "$url"; exit; }
+              fi
+              sleep .25
+            done
+            if [[ $(jobs -pr) == "$pid" ]]; then kill "$pid" 2>/dev/null || :; fi
+            echo "$log"; exit 2
+          windows: |
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $Action, $Root, $Target, $Banner, $launchArgs = $request
+            if ($Action -in '-h','--help') { 'Usage: cloudflared-manager ACTION DIR TARGET BANNER [ARGS...]'; return }
+            $exe = Join-Path $Root 'cloudflared.exe'
+            $state = Join-Path $Root '.cloudflared-runtime'
+            function ShareUrl($log) {
+                $text = Get-Content -LiteralPath $log -TotalCount 100 -ErrorAction SilentlyContinue
+                [regex]::Match(($text -join "`n"), $Banner).Groups[1].Value
+            }
+            if ($Action -in 'list','stop') {
+                $selected = $Target -split ','
+                $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                $prefix = [regex]::Escape("$exe tunnel --no-autoupdate --pidfile $state\")
+                $pattern = '^' + $prefix + '([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.log)\.pid --logfile ' + [regex]::Escape("$state\") + '\1 --config (.+)$'
+                foreach ($candidate in Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -Property ProcessId,CreationDate) {
+                    if ((Invoke-CimMethod -InputObject $candidate -MethodName GetOwnerSid -ErrorAction SilentlyContinue).Sid -ne $sid) { continue }
+                    $id = $candidate.ProcessId
+                    if ($Action -eq 'stop') {
+                        if (!($selected -like "*:${id}:*")) { continue }
+                        $live = Get-Process -Id $id -ErrorAction SilentlyContinue
+                        if (!$live) { continue }; $null = $live.Handle
+                    }
+                    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -Property CreationDate,ExecutablePath,CommandLine
+                    if ($p.CreationDate -ne $candidate.CreationDate -or $p.ExecutablePath -ne $exe -or !$p.CommandLine) { continue }
+                    if ($p.CommandLine.Replace('"','') -notmatch $pattern) { continue }
+                    $marker = $Matches[1]; $tail = $Matches[2]; $log = Join-Path $state $marker
+                    $quick = "$state\quick.yml --url "; $info = ''
+                    $ready = (Get-Content -LiteralPath "$log.pid" -TotalCount 1 -ErrorAction SilentlyContinue) -eq [string]$id
+                    if ($tail.StartsWith($quick, [StringComparison]::OrdinalIgnoreCase)) {
+                        $kind = 'quick'; $label = $tail.Substring($quick.Length)
+                        if ($ready) { $info = ShareUrl $log }
+                    } elseif ($tail.EndsWith(' run')) {
+                        $config = $tail.Substring(0,$tail.Length-4)
+                        if ([IO.Path]::GetDirectoryName($config).TrimEnd('\') -ne $Root.TrimEnd('\')) { continue }
+                        $kind = 'fixed'; $label = [IO.Path]::GetFileName($config)
+                        if ($ready) { $info = 'ready' }
+                    } else { continue }
+                    if ($Action -eq 'list') { "$id`t$label`t$marker`t$kind`t$info" }
+                    elseif ($selected -contains "${kind}:${id}:$marker" -and !$live.HasExited) { $live.Kill(); "$id" }
+                }
+                return
+            }
+            $log = Join-Path $state ([Guid]::NewGuid().ToString() + '.log')
+            $parts = @('tunnel','--no-autoupdate','--pidfile',"$log.pid",'--logfile',$log) + $launchArgs
+            $child = Start-Process $exe -ArgumentList (($parts | ForEach-Object { '"' + $_ + '"' }) -join ' ') -WorkingDirectory $Root -WindowStyle Hidden -PassThru
+            for ($i = 0; $i -lt 180 -and !$child.HasExited; $i++) {
+                if ((Get-Content -LiteralPath "$log.pid" -TotalCount 1 -ErrorAction SilentlyContinue) -eq [string]$child.Id) {
+                    if ($Action -ne 'quick') { return }
+                    $url = ShareUrl $log; if ($url) { $url; return }
+                }
+                Start-Sleep -Milliseconds 250
+            }
+            if (!$child.HasExited) { $child.Kill() }
+            $log; exit 2
+      - id: args
+        value:
+          - {expr: 'if(steps.windows, null, "-c")'}
+          - {expr: 'if(steps.windows, null, steps.scripts.unix)'}
+          - {expr: 'if(steps.windows, null, "cloudflared-manager")'}
+          - {expr: 'inputs.action'}
+          - {expr: 'inputs.home.dir'}
+          - {expr: 'inputs.target'}
+          - '[|] *(https://[a-z0-9-]+[.]trycloudflare[.]com) *[|]'
+          - --config
+          - {expr: 'if(inputs.action == "quick", pathJoin(inputs.home.platform, inputs.home.state, "quick.yml"), pathJoin(inputs.home.platform, inputs.home.dir, if(inputs.action == "fixed", inputs.target, ".")))'}
+          - {expr: 'if(inputs.action == "quick", "--url", "run")'}
+          - {expr: 'if(inputs.action == "quick", inputs.target, null)'}
+      - id: argv
+        value: {expr: 'filter(steps.args, arg, arg != null)'}
+      # PowerShell 5.1 的 -EncodedCommand 接受 UTF-16LE。参数作为单行 JSON 数据传递，路径不作为脚本解释。
+      - id: ps
+        when: {expr: 'steps.windows'}
+        value:
+          expr: >-
+            concat("$request = @'\n", toJson(steps.argv), "\n'@ | ConvertFrom-Json\n", steps.scripts.windows)
+      - id: psArgs
+        when: {expr: 'steps.windows'}
+        value: [-NoProfile, -NonInteractive, -EncodedCommand, {expr: 'parseJson(toJson(encodeText(steps.ps, "UTF-16LE")))'}]
+      - id: run
+        use: runCommand
+        params:
+          command: {expr: 'if(steps.windows, "powershell.exe", "bash")'}
+          args: {expr: 'if(steps.windows, steps.psArgs, steps.argv)'}
+      - id: notReady
+        when: {expr: 'steps.run.exitCode == 2 && (inputs.action == "quick" || inputs.action == "fixed") && trim(steps.run.stdout) != ""'}
+        finish: {result: failed, message: {expr: 'concat("未能建立连接，请查看 ", trim(steps.run.stdout))'}}
+      - id: failed
+        when: {expr: 'steps.run.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'trim(concat(steps.run.stderr, steps.run.stdout))'}}
+    outputs:
+      text: {expr: 'trim(steps.run.stdout)'}
+
+  instances:
+    inputs: [home, kind]
+    steps:
+      - id: list
+        call: command
+        params: {home: {expr: 'inputs.home'}, action: list, target: ""}
+      - id: rows
+        value: {expr: 'map(filter(split(steps.list.text, "\n"), line, trim(line) != ""), line, split(trim(line), "\t"))'}
+    outputs:
+      rows: {expr: 'filter(steps.rows, r, inputs.kind == "all" || r[3] == inputs.kind)'}
+
+  manage:
+    inputs: [kind, stopping]
+    steps:
+      - id: home
+        call: location
+        params: {mode: current}
+      - id: query
+        call: instances
+        params: {home: {expr: 'steps.home'}, kind: {expr: 'inputs.kind'}}
+      - id: empty
+        when: {expr: 'listLength(steps.query.rows) == 0'}
+        finish: {result: success, message: 当前安装目录没有运行中的此类隧道。}
+      - id: entries
+        value:
+          expr: >-
+            map(steps.query.rows, r, concat(r[0], "  ", r[1], "  ",
+              if(r[4] == "ready", "已连接", if(coalesce(r[4], "") == "", "正在连接", r[4]))))
+      - id: status
+        when: {expr: '!inputs.stopping'}
+        finish: {result: success, message: {expr: 'join(steps.entries, "\n")'}}
+      - id: form
+        fields:
+          - key: instances
+            title: 勾选要停止的实例
+            type: multiSelect
+            required: true
+            options: {from: {expr: 'steps.entries'}}
+      - id: selected
+        value:
+          expr: >-
+            filter(steps.query.rows, r, any(steps.form.instances, entry, first(split(entry, " ")) == r[0]))
+      - id: emptySelection
+        when: {expr: 'listLength(steps.selected) == 0'}
+        finish: {result: failed, message: 请先勾选要停止的实例。}
+      - id: stop
+        call: command
+        params:
+          home: {expr: 'steps.home'}
+          action: stop
+          target: {expr: 'join(map(steps.selected, r, concat(r[3], ":", r[0], ":", r[2])), ",")'}
+      - id: count
+        value: {expr: 'listLength(filter(split(steps.stop.text, "\n"), line, line != ""))'}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已请求停止 ", toString(steps.count), " 个实例。", if(steps.count < listLength(steps.selected), "其余所选实例已退出。", ""))'}}
+
+  start:
+    inputs: [home, kind, target]
+    steps:
+      - id: state
+        use: createDirectory
+        params: {path: {expr: 'inputs.home.state'}}
+      - id: quickConfig
+        when: {expr: 'inputs.kind == "quick"'}
+        use: createFile
+        params: {path: {expr: 'pathJoin(inputs.home.platform, steps.state.path, "quick.yml")'}, content: "{}", overwrite: true}
+      - id: run
+        call: command
+        params: {home: {expr: 'inputs.home'}, action: {expr: 'inputs.kind'}, target: {expr: 'inputs.target'}}
+      - id: done
+        finish: {result: success, message: {expr: 'if(inputs.kind == "fixed", concat("已连接 ", inputs.target), steps.run.text)'}}
+
+  origin:
+    inputs: [url]
+    steps:
+      - id: url
+        value: {expr: 'trim(inputs.url)'}
+      - id: address
+        value: {expr: 'regexExtract(steps.url, "^https?://([^/?#[:space:]]+)/?$", 1)'}
+      - id: invalid
+        when: {expr: 'steps.address == null || parseEndpoint(steps.address) == null'}
+        finish: {result: failed, message: 请输入 HTTP(S) 服务地址，例如 http://127.0.0.1:8080。}
+    outputs:
+      url: {expr: 'concat(first(split(steps.url, "://")), "://", steps.address)'}
+
+  requireInstalled:
+    inputs: [home]
+    steps:
+      - id: missing
+        when: {expr: '!inputs.home.installed'}
+        finish: {result: failed, message: {expr: 'concat("请先安装 Cloudflared，当前程序路径：", inputs.home.exe)'}}
+
+functions:
+  - id: install
+    group: 安装管理
+    title: 安装 Cloudflared
+    steps:
+      - id: home
+        call: location
+        params: {mode: choose}
+      - id: saveExisting
+        when: {expr: 'steps.home.installed'}
+        call: saveLocation
+        params: {home: {expr: 'steps.home'}}
+      - id: existing
+        when: {expr: 'steps.home.installed'}
+        finish: {result: success, message: {expr: 'concat("程序已存在。\n安装目录：", steps.home.dir, "\n可执行文件：", steps.home.exe)'}}
+      - id: platform
+        value: {expr: 'if(steps.home.platform == "macos", "darwin", steps.home.platform)'}
+      - id: archNames
+        value: {x64: amd64, x86: "386", aarch64: arm64}
+      - id: arch
+        value: {expr: 'coalesce(steps.archNames[steps.home.architecture], steps.home.architecture)'}
+      - id: name
+        value: {expr: 'concat("cloudflared-", steps.platform, "-", steps.arch, if(steps.platform == "windows", ".exe", if(steps.platform == "darwin", ".tgz", "")))'}
+      # 官方 latest 跳转到具体 tag。校验值取自该 tag 下实际上传的安装包。
+      - id: latest
+        use: httpRequest
+        params:
+          method: HEAD
+          url: https://github.com/cloudflare/cloudflared/releases/latest
+          followRedirects: false
+      - id: version
+        value: {expr: 'regexExtract(coalesce(steps.latest.headers.Location, ""), "/releases/tag/([^/?#]+)$", 1)'}
+      - id: noRelease
+        when: {expr: 'steps.version == null'}
+        finish: {result: failed, message: 无法从官方发布页获取最新版本。}
+      - id: assets
+        use: httpRequest
+        params: {method: GET, url: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/expanded_assets/", steps.version)'}}
+      - id: asset
+        value: {expr: 'first(split(decodeText(steps.assets.body, "utf-8"), "</li>"), entry, contains(entry, concat("/releases/download/", steps.version, "/", steps.name, "\"")))'}
+      - id: digest
+        value: {expr: 'regexExtract(coalesce(steps.asset, ""), "sha256:([0-9a-f]{64})", 1)'}
+      - id: unavailable
+        when: {expr: 'steps.digest == null'}
+        finish: {result: failed, message: {expr: 'concat("未找到 ", steps.version, " 的安装包或 SHA-256：", steps.name)'}}
+      - id: download
+        use: downloadFile
+        params:
+          url: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/download/", steps.version, "/", steps.name)'}
+          name: {expr: 'if(steps.platform == "darwin", steps.name, executableName(steps.home.platform, "cloudflared"))'}
+          destination: {expr: 'if(steps.platform == "darwin", steps.home.state, steps.home.dir)'}
+          sha256: {expr: 'steps.digest'}
+      - id: undoDownload
+        rollbackFor: download
+        use: deleteFile
+        params: {path: {expr: 'steps.download.path'}}
+      - id: unpack
+        when: {expr: 'steps.platform == "darwin"'}
+        use: extractArchive
+        params: {path: {expr: 'steps.download.path'}, destination: {expr: 'steps.home.dir'}}
+      - id: undoUnpack
+        rollbackFor: unpack
+        use: deleteFile
+        params: {path: {expr: 'steps.home.exe'}}
+      - id: executable
+        when: {expr: 'steps.platform != "windows"'}
+        use: grantPathAccess
+        params: {path: {expr: 'steps.home.exe'}, to: owner, access: readExecute}
+      - id: versionCheck
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: ["--version"]}
+      - id: failed
+        when: {expr: 'steps.versionCheck.exitCode != 0'}
+        finish: {result: failed, message: Cloudflared 版本检查失败。}
+      - id: cleanPackage
+        when: {expr: 'steps.platform == "darwin"'}
+        use: deleteFile
+        params: {path: {expr: 'steps.download.path'}}
+      - id: save
+        call: saveLocation
+        params: {home: {expr: 'steps.home'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat(trim(steps.versionCheck.stdout), "\n安装目录：", steps.home.dir, "\n可执行文件：", steps.home.exe)'}}
+
+  - id: status
+    group: 安装管理
+    title: 查看状态
+    steps:
+      - id: home
+        call: location
+        params: {mode: status}
+      - id: details
+        value: {expr: 'concat("安装目录：", steps.home.dir, if(steps.home.installed, "\n可执行文件：", "\n预期文件："), steps.home.exe)'}
+      - id: missing
+        when: {expr: '!steps.home.installed'}
+        finish: {result: success, message: {expr: 'concat("未找到 Cloudflared 程序。\n", steps.details)'}}
+      - id: executable
+        use: commandExists
+        params: {command: {expr: 'steps.home.exe'}}
+      - id: version
+        when: {expr: 'steps.executable.exists'}
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: ["--version"]}
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat("已找到 Cloudflared 程序。\n", steps.details, "\n版本：",
+                if(steps.executable.exists && steps.version.exitCode == 0 && trim(steps.version.stdout) != "", trim(steps.version.stdout), "无法读取"))
+
+  - id: setPath
+    group: 安装管理
+    title: 切换 Cloudflared 安装目录
+    steps:
+      - id: home
+        call: location
+        params: {mode: choose}
+      - id: save
+        call: saveLocation
+        params: {home: {expr: 'steps.home'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("当前安装目录：", steps.home.dir)'}}
+
+  - id: uninstall
+    group: 安装管理
+    title: 卸载当前目录的 Cloudflared
+    steps:
+      - id: home
+        call: location
+        params: {mode: current}
+      - id: missing
+        when: {expr: '!steps.home.installed'}
+        finish: {result: success, message: {expr: 'concat("当前目录没有可卸载的程序：", steps.home.dir)'}}
+      - id: confirm
+        fields:
+          - key: remove
+            title: {expr: 'concat("删除程序 ", steps.home.exe, "？域名配置和凭据将保留。")'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
+      - id: active
+        call: instances
+        params: {home: {expr: 'steps.home'}, kind: all}
+      - id: busy
+        when: {expr: 'listLength(steps.active.rows) > 0'}
+        finish: {result: failed, message: 请先停止当前目录的隧道，再卸载程序。}
+      - id: remove
+        use: deleteFile
+        params: {path: {expr: 'steps.home.exe'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已卸载程序，配置和凭据保存在 ", steps.home.dir)'}}
+
+  - id: quick
+    group: 临时访问
+    title: 临时分享本地服务
+    steps:
+      - id: home
+        call: location
+        params: {mode: current}
+      - id: installed
+        call: requireInstalled
+        params: {home: {expr: 'steps.home'}}
+      - id: form
+        fields:
+          - {key: url, title: 要公开分享的本地服务地址, type: input, value: "http://127.0.0.1:8080", required: true}
+      - id: origin
+        call: origin
+        params: {url: {expr: 'steps.form.url'}}
+      - id: start
+        call: start
+        params: {home: {expr: 'steps.home'}, kind: quick, target: {expr: 'steps.origin.url'}}
+
+  - id: quickStatus
+    group: 临时访问
+    title: 查看临时访问实例
+    steps:
+      - id: manage
+        call: manage
+        params: {kind: quick, stopping: false}
+
+  - id: quickStop
+    group: 临时访问
+    title: 停止临时访问实例
+    steps:
+      - id: manage
+        call: manage
+        params: {kind: quick, stopping: true}
+
+  - id: configure
+    group: 固定域名隧道
+    title: 导入固定域名隧道
+    steps:
+      - id: home
+        call: location
+        params: {mode: current}
+      - id: form
+        fields:
+          - {key: hostname, title: 已绑定该隧道的域名, type: input, required: true}
+          - {key: origin, title: 源站地址, type: input, value: "http://127.0.0.1:8080", required: true}
+          - {key: credential, title: 该域名专用的凭据 JSON（由 cloudflared tunnel create 生成）, type: file, mode: file, required: true}
+      - id: hostname
+        value: {expr: 'toLower(trim(steps.form.hostname))'}
+      - id: endpoint
+        value: {expr: 'parseEndpoint(steps.hostname)'}
+      - id: badHostname
+        when: {expr: 'steps.endpoint.kind != "hostname" || steps.endpoint.port != null || !contains(steps.hostname, ".")'}
+        finish: {result: failed, message: 请输入完整域名，例如 panel.example.com。}
+      - id: origin
+        call: origin
+        params: {url: {expr: 'steps.form.origin'}}
+      - id: source
+        use: readFile
+        params: {path: {expr: 'steps.form.credential'}, encoding: UTF-8}
+      - id: credential
+        value: {expr: 'parseJson(steps.source.content)'}
+      - id: uuid
+        value: {expr: 'toLower(coalesce(steps.credential.TunnelID, fileName(steps.home.platform, steps.form.credential, ".json")))'}
+      - id: invalid
+        when: {expr: 'regexExtract(steps.uuid, "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$") == null || coalesce(steps.credential.TunnelSecret, "") == "" || coalesce(steps.credential.AccountTag, "") == ""'}
+        finish: {result: failed, message: 请选择 cloudflared tunnel create 生成的隧道凭据 JSON。}
+      - id: directory
+        use: createDirectory
+        params: {path: {expr: 'steps.home.dir'}}
+      - id: secretName
+        value: {expr: 'concat(steps.uuid, ".json")'}
+      - id: secret
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.home.platform, steps.home.dir, steps.secretName)'}}
+      - id: existing
+        when: {expr: 'steps.secret.exists'}
+        use: readFile
+        params: {path: {expr: 'steps.secret.absolutePath'}, encoding: UTF-8}
+      - id: conflict
+        when: {expr: 'steps.secret.exists && parseJson(steps.existing.content) != steps.credential'}
+        finish: {result: failed, message: 安装目录内已有同名凭据，内容与所选文件不同。}
+      - id: saveSecret
+        when: {expr: '!steps.secret.exists'}
+        use: createFile
+        params: {path: {expr: 'steps.secret.absolutePath'}, content: {expr: 'steps.source.content'}}
+      - id: config
+        use: createFile
+        params:
+          path: {expr: 'pathJoin(steps.home.platform, steps.home.dir, concat(steps.hostname, ".yml"))'}
+          content:
+            expr: >-
+              concat("tunnel: ", toJson(steps.uuid), "\ncredentials-file: ", toJson(steps.secretName),
+                "\ningress:\n  - hostname: ", toJson(steps.hostname), "\n    service: ", toJson(steps.origin.url),
+                "\n  - service: http_status:404\n")
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已创建 ", steps.config.path, "。请确认该域名的 DNS 指向 ", steps.uuid, ".cfargotunnel.com。")'}}
+
+  - id: fixed
+    group: 固定域名隧道
+    title: 启动固定域名隧道
+    steps:
+      - id: home
+        call: location
+        params: {mode: current}
+      - id: installed
+        call: requireInstalled
+        params: {home: {expr: 'steps.home'}}
+      - id: files
+        use: listDirectory
+        params: {path: {expr: 'steps.home.dir'}}
+      - id: configs
+        value: {expr: 'filter(steps.files.entries, f, f.type == "file" && regexExtract(toLower(f.name), "[.]ya?ml$") != null)'}
+      - id: empty
+        when: {expr: 'listLength(steps.configs) == 0'}
+        finish: {result: failed, message: 请先导入固定域名隧道，或将已有的隧道 YAML 放入当前安装目录。}
+      - id: form
+        fields:
+          - key: config
+            title: 选择隧道配置
+            type: select
+            required: true
+            options: {from: {expr: 'steps.configs'}, labelKey: name, valueKey: name}
+      - id: start
+        call: start
+        params: {home: {expr: 'steps.home'}, kind: fixed, target: {expr: 'steps.form.config'}}
+
+  - id: fixedStatus
+    group: 固定域名隧道
+    title: 查看固定域名隧道实例
+    steps:
+      - id: manage
+        call: manage
+        params: {kind: fixed, stopping: false}
+
+  - id: fixedStop
+    group: 固定域名隧道
+    title: 停止固定域名隧道实例
+    steps:
+      - id: manage
+        call: manage
+        params: {kind: fixed, stopping: true}
+
+  - id: setApiToken
+    group: API 认证
+    title: 设置或更换 API Token
+    steps:
+      - id: form
+        fields:
+          - {key: token, title: Cloudflare API Token, type: input, required: true}
+      - id: invalid
+        when: {expr: 'regexExtract(steps.form.token, "^[!-~]+$") != steps.form.token'}
+        finish: {result: failed, message: 请输入单行 API Token，内容中不能包含空格。}
+      - id: settings
+        call: settings
+      - id: folder
+        use: createDirectory
+        params: {path: {expr: 'steps.settings.dir'}}
+      - id: save
+        use: createFile
+        params: {path: {expr: 'steps.settings.token'}, content: {expr: 'steps.form.token'}, overwrite: true}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("Cloudflare API Token 已保存到 ", steps.settings.token)'}}
+
+  - id: verifyApiToken
+    group: API 认证
+    title: 验证 API Token
+    steps:
+      - id: settings
+        call: settings
+      - id: file
+        use: getPathInfo
+        params: {path: {expr: 'steps.settings.token'}}
+      - id: missing
+        when: {expr: 'steps.file.type != "file"'}
+        finish: {result: failed, message: 请先设置 Cloudflare API Token。}
+      - id: form
+        fields:
+          - {key: account, title: 账户级 Token 请填写所属账户 ID，个人 Token 留空, type: input}
+      - id: account
+        value: {expr: 'trim(coalesce(steps.form.account, ""))'}
+      - id: invalid
+        when: {expr: 'steps.account != "" && regexExtract(steps.account, "^[a-fA-F0-9]{32}$") != steps.account'}
+        finish: {result: failed, message: 账户 ID 应为 32 位十六进制字符。}
+      - id: saved
+        use: readFile
+        params: {path: {expr: 'steps.settings.token'}, encoding: UTF-8}
+      - id: verify
+        use: httpRequest
+        params:
+          method: GET
+          base: https://api.cloudflare.com/client/v4/
+          path: {expr: 'if(steps.account == "", "user/tokens/verify", concat("accounts/", steps.account, "/tokens/verify"))'}
+          headers: {Authorization: {expr: 'concat("Bearer ", trim(steps.saved.content))'}}
+          followRedirects: false
+          timeout: 10000
+      - id: denied
+        when: {expr: 'steps.verify.statusCode != 200'}
+        finish: {result: failed, message: {expr: 'concat("Token 验证未通过（HTTP ", toString(steps.verify.statusCode), "）。")'}}
+      - id: response
+        value: {expr: 'parseJson(decodeText(steps.verify.body, "UTF-8"))'}
+      - id: inactive
+        when: {expr: 'steps.response.success != true || steps.response.result.status != "active"'}
+        finish: {result: failed, message: Token 当前无效。}
+      - id: done
+        finish: {result: success, message: API Token 有效。}
