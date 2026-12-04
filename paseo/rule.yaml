@@ -91,7 +91,7 @@ templates:
       name: {expr: 'if(steps.legacy, "opencode-ai", "@opencode/cli")'}
       spec: {expr: 'if(steps.legacy, "opencode-ai@1", "@opencode/cli@latest")'}
 
-  # 从 ~/.paseo/data-dir 读取自定义数据目录，缺省使用 ~/.paseo。为本次运行设置 PASEO_HOME 并清除远端目标。
+  # 从 ~/.paseo/data-dir 读取自定义数据目录，缺省使用 ~/.paseo，返回路径供调用方显式选择实例。
   paseoHome:
     steps:
       - id: system
@@ -105,19 +105,27 @@ templates:
         when: {expr: 'steps.preference.exists'}
         use: readFile
         params: {path: {expr: 'steps.preference.absolutePath'}, encoding: UTF-8}
-      - id: path
-        value: {expr: 'coalesce(steps.saved.content, steps.defaultHome)'}
-      - id: home
-        use: setEnv
-        params: {scope: run, name: PASEO_HOME, value: {expr: 'steps.path'}}
-      - id: clearEndpoint
-        use: deleteEnv
-        params: {scope: run, name: PASEO_HOST}
     outputs:
-      path: {expr: 'steps.path'}
+      path: {expr: 'coalesce(steps.saved.content, steps.defaultHome)'}
       defaultHome: {expr: 'steps.defaultHome'}
       platform: {expr: 'steps.system.platform'}
       preference: {expr: 'steps.preference.absolutePath'}
+
+  # 读取所选数据目录里的单项持久配置，供网络设置表单回填。
+  paseoConfigValue:
+    inputs: [key]
+    steps:
+      - id: home
+        call: paseoHome
+      - id: config
+        call: checkedCommand
+        params:
+          command: paseo
+          args: [daemon, config, get, {expr: 'inputs.key'}, "--json", "--home", {expr: 'steps.home.path'}]
+    outputs:
+      value: {expr: 'parseJson(steps.config.stdout).value'}
+      home: {expr: 'steps.home.path'}
+      platform: {expr: 'steps.home.platform'}
 
   # 查询所选目录的 daemon 状态；CLI 报已停止时，再用 PID 文件的近期心跳判断状态是否存疑。
   daemonStatus:
@@ -128,7 +136,7 @@ templates:
         use: runCommand
         params:
           command: paseo
-          args: [daemon, status, "--json"]
+          args: [daemon, status, "--json", "--home", {expr: 'steps.home.path'}]
       - id: failed
         when: {expr: 'steps.status.exitCode != 0'}
         finish:
@@ -136,8 +144,10 @@ templates:
           message: {expr: 'concat("查询 Paseo 状态失败：", steps.home.path, "\n", steps.status.stderr)'}
       - id: state
         value: {expr: 'parseJson(steps.status.stdout)'}
+      - id: localStates
+        value: [running, not_ready, stopped]
       - id: unknown
-        when: {expr: 'steps.state.localDaemon != "running" && steps.state.localDaemon != "not_ready" && steps.state.localDaemon != "stopped"'}
+        when: {expr: '!any(steps.localStates, state, state == steps.state.localDaemon)'}
         finish:
           result: failed
           message: {expr: 'concat("CLI 没有返回本机 daemon 状态，数据目录：", steps.home.path)'}
@@ -154,7 +164,7 @@ templates:
             - -e
             - |
               const fs = require('node:fs');
-              const file = require('node:path').join(process.env.PASEO_HOME, 'paseo.pid');
+              const file = process.argv[1];
               let recent = false;
               try {
                 const fd = fs.openSync(file, 'r');
@@ -167,6 +177,8 @@ templates:
                 } finally { fs.closeSync(fd); }
               } catch (err) { if (err.code !== 'ENOENT') throw err; }
               process.stdout.write(String(recent));
+            - "--"
+            - {expr: 'steps.pidFile.absolutePath'}
       - id: heartbeatFailed
         when: {expr: 'steps.pidFile.realPath != null && steps.heartbeat.exitCode != 0'}
         finish:
@@ -319,6 +331,7 @@ templates:
     outputs:
       localDaemon: {expr: 'steps.status.localDaemon'}
       desktopManaged: {expr: 'steps.status.desktopManaged'}
+      home: {expr: 'steps.status.home'}
 
   # 用当前 npm 全局安装指定包，随后运行其 CLI 确认安装后的版本。
   installAndReadVersion:
@@ -387,7 +400,7 @@ functions:
         call: checkedCommand
         params:
           command: paseo
-          args: ["daemon", "stop"]
+          args: ["daemon", "stop", "--home", {expr: 'steps.state.home'}]
       - id: remove
         call: checkedCommand
         params:
@@ -422,13 +435,13 @@ functions:
         call: checkedCommand
         params:
           command: paseo
-          args: ["daemon", "stop", "--keep-terminals"]
+          args: ["daemon", "stop", "--keep-terminals", "--home", {expr: 'steps.state.home'}]
       - id: restoreOnFailure
         rollbackFor: stop
         use: runCommand
         params:
           command: paseo
-          args: [daemon, start]
+          args: [daemon, start, "--home", {expr: 'steps.state.home'}]
       - id: upgrade
         call: installAndReadVersion
         params: {command: paseo, package: "@getpaseo/cli@latest"}
@@ -437,7 +450,7 @@ functions:
         call: checkedCommand
         params:
           command: paseo
-          args: ["daemon", "start"]
+          args: ["daemon", "start", "--home", {expr: 'steps.state.home'}]
       - id: done
         finish:
           result: success
@@ -510,9 +523,8 @@ functions:
               const fs = require('node:fs');
               const path = require('node:path');
               const { spawnSync } = require('node:child_process');
-              const [raw, version, executable, codex, opencode, uncertain] = process.argv.slice(1);
+              const [raw, version, executable, codex, opencode, uncertain, home] = process.argv.slice(1);
               const s = JSON.parse(raw);
-              const home = process.env.PASEO_HOME;
               const configFile = path.join(home, 'config.json');
               let config;
               try { config = JSON.parse(fs.readFileSync(configFile, 'utf8')); }
@@ -549,11 +561,13 @@ functions:
               if (s.startedAt) show('启动时间', s.startedAt);
               if (s.desktopManaged) show('管理方式', 'Paseo Desktop');
               show('日志文件', s.logPath || path.join(home, 'daemon.log'));
-              const listen = s.listen || s.configuredListen;
+              const configuredListen = config?.daemon?.listen || s.configuredListen;
+              const listen = s.listen || configuredListen;
               show('监听地址' + (s.listen ? '' : '（配置）'), listen || '未知');
+              if (s.listen && configuredListen && s.listen !== configuredListen) show('监听地址（配置）', configuredListen);
               if (config) {
                 show('内置 Web UI（配置）', on(config.features?.webUi?.enabled));
-                const hostnames = config.daemon?.hostnames;
+                const hostnames = config.daemon?.hostnames ?? config.daemon?.allowedHosts;
                 show('绑定域名（配置）', hostnames === true ? '所有域名' : (hostnames || []).join(', ') || '未配置');
                 show('密码（配置）', config.daemon?.auth?.password || process.env.PASEO_PASSWORD ? '已设置' : '未设置');
               } else {
@@ -579,10 +593,11 @@ functions:
                   'CPU ' + cpu.toFixed(1) + '%，内存 ' + (rss / 1024).toFixed(1) + ' MiB' : '无法查询');
               }
               if (s.connectedDaemon === 'reachable') {
-                // Windows 的 npm shim 由 cmd 执行；命令及参数均为固定值。
-                const result = process.platform === 'win32'
-                  ? run('cmd.exe', ['/d', '/c', 'paseo ls --global --json'])
-                  : run('paseo', ['ls', '--global', '--json']);
+                const args = ['ls', '--global', '--json', '--home', home];
+                // Windows 的 npm 启动脚本通过 Node 入口执行，目录始终作为独立参数传递。
+                const result = process.platform === 'win32' && /[.]cmd$/i.test(executable)
+                  ? run(process.execPath, [path.join(path.dirname(executable), 'node_modules', '@getpaseo', 'cli', 'bin', 'paseo'), ...args])
+                  : run(executable, args);
                 let summary = '无法查询';
                 if (result.status === 0) {
                   try {
@@ -604,6 +619,7 @@ functions:
             - {expr: 'coalesce(steps.codex.path, "")'}
             - {expr: 'coalesce(steps.opencode.path, "")'}
             - {expr: 'if(steps.state.uncertain, "true", "false")'}
+            - {expr: 'steps.state.home'}
       - id: failed
         when: {expr: 'steps.details.exitCode != 0'}
         finish:
@@ -619,13 +635,13 @@ functions:
     group: Paseo
     title: 启用 Paseo（启动本机 daemon）
     steps:
-      - id: before
+      - id: state
         call: localStateForChange
       - id: start
         call: checkedCommand
         params:
           command: paseo
-          args: ["daemon", "start"]
+          args: ["daemon", "start", "--home", {expr: 'steps.state.home'}]
       - id: done
         finish:
           result: success
@@ -652,11 +668,102 @@ functions:
         call: checkedCommand
         params:
           command: paseo
-          args: ["daemon", "stop"]
+          args: ["daemon", "stop", "--home", {expr: 'steps.state.home'}]
       - id: done
         finish:
           result: success
           message: "本机 daemon 已停止"
+
+  # 校验单个 TCP 监听地址和端口，再由 Paseo 保存；已有套接字等配置可原样保留。
+  - id: setPaseoListen
+    group: Paseo
+    title: 设置 Paseo 监听地址
+    steps:
+      - id: current
+        call: paseoConfigValue
+        params: {key: daemon.listen}
+      - id: form
+        fields:
+          - key: listen
+            title: 监听 IP 和端口（例如 127.0.0.1:6767 或 [::1]:6767）
+            type: input
+            required: true
+            value: {expr: 'coalesce(steps.current.value, "127.0.0.1:6767")'}
+      - id: unchanged
+        when: {expr: 'steps.form.listen == steps.current.value'}
+        finish: {result: success, message: 监听配置未变更。}
+      - id: endpoint
+        value: {expr: 'parseEndpoint(trim(steps.form.listen))'}
+      - id: invalid
+        when:
+          expr: >-
+            (steps.endpoint.kind != "ipv4" && steps.endpoint.kind != "ipv6") ||
+            steps.endpoint.port == null || steps.endpoint.port == 0
+        finish: {result: failed, message: "请输入 IPv4:端口 或 [IPv6]:端口，端口范围为 1–65535。"}
+      - id: address
+        value:
+          expr: >-
+            concat(if(steps.endpoint.kind == "ipv6", concat("[", steps.endpoint.host, "]"), steps.endpoint.host),
+              ":", toString(steps.endpoint.port))
+      - id: save
+        call: checkedCommand
+        params:
+          command: paseo
+          args: [daemon, config, set, daemon.listen, {expr: 'steps.address'}, "--home", {expr: 'steps.current.home'}]
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("已保存监听地址 ", steps.address, "。下次启动时生效；正在运行的实例请重启。\n", steps.save.stdout)'}
+
+  # 编辑 daemon 的 Host 允许列表；兼容旧域名配置、已有后缀规则和允许所有域名的实例。
+  - id: setPaseoHostnames
+    group: Paseo
+    title: 设置 Paseo 绑定域名
+    steps:
+      - id: current
+        call: paseoConfigValue
+        params: {key: daemon.hostnames}
+      - id: original
+        value: {expr: 'if(steps.current.value == true, "*", join(toArray(steps.current.value), "\n"))'}
+      - id: form
+        fields:
+          - key: domains
+            title: {expr: 'concat(if(steps.current.value == true, "当前允许所有域名（*）。", ""), "允许访问的 ASCII 域名（每行一个，留空清除；DNS 解析需另行设置）")'}
+            type: textarea
+            value: {expr: 'steps.original'}
+      - id: unchanged
+        when: {expr: 'coalesce(steps.form.domains, "") == steps.original'}
+        finish: {result: success, message: 绑定域名未变更。}
+      - id: names
+        value: {expr: 'filter(map(split(coalesce(steps.form.domains, ""), "\n"), line, trim(line)), name, name != "")'}
+      - id: invalidName  # 域名允许单个前导点表示后缀，不能带端口、IPv6 冒号或末尾空标签。
+        value:
+          expr: >-
+            first(steps.names, name, contains(name, ":") || regexExtract(name, "[.]$") != null ||
+              parseEndpoint(coalesce(regexExtract(name, "^[.](.*)$", 1), name)) == null)
+      - id: invalid
+        when: {expr: 'steps.invalidName != null'}
+        finish:
+          result: failed
+          message: {expr: 'concat("无效域名：", steps.invalidName, "。请每行输入一个域名，例如 paseo.example.com。")'}
+      - id: domains
+        value: {expr: 'toJson(distinct(map(steps.names, name, toLower(name))))'}
+      - id: cli
+        use: commandExists
+        params: {command: paseo}
+      - id: npmShim  # Windows 的 .cmd 无法可靠转发带双引号的 JSON，直接运行同一 npm 安装里的 CLI 入口。
+        value: {expr: 'steps.current.platform == "windows" && regexExtract(steps.cli.path, "[.][Cc][Mm][Dd]$") != null'}
+      - id: args
+        value:
+          direct: [daemon, config, set, daemon.hostnames, &domainList {expr: 'steps.domains'}, "--home", &domainHome {expr: 'steps.current.home'}]
+          node: [{expr: 'pathJoin("windows", steps.cli.path, "..", "node_modules", "@getpaseo", "cli", "bin", "paseo")'}, daemon, config, set, daemon.hostnames, *domainList, "--home", *domainHome]
+      - id: save
+        call: checkedCommand
+        params:
+          command: {expr: 'if(steps.npmShim, "node", steps.cli.path)'}
+          args: {expr: 'if(steps.npmShim, steps.args.node, steps.args.direct)'}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已保存绑定域名 ", steps.domains, "。\n", steps.save.stdout)'}}
 
   # 将用户选择的中继开关写入所选实例的 daemon.relay.enabled，并显示 CLI 的应用结果。
   - id: setPaseoRelay
@@ -680,7 +787,7 @@ functions:
         call: checkedCommand
         params:
           command: paseo
-          args: [daemon, config, set, daemon.relay.enabled, {expr: 'if(steps.choice.enabled == "on", "true", "false")'}]
+          args: [daemon, config, set, daemon.relay.enabled, {expr: 'if(steps.choice.enabled == "on", "true", "false")'}, "--home", {expr: 'steps.home.path'}]
       - id: done
         finish:
           result: success
