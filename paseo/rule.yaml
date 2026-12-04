@@ -644,10 +644,13 @@ functions:
                 if (s.relay?.enabled === true && s.listen) {
                   const pair = runPaseo(['daemon', 'pair', '--json', '--host', s.listen], {env: {...process.env, PASEO_HOME: home}});
                   try {
-                    const uri = pair.status === 0 ? JSON.parse(pair.stdout).connectionUri : null;
+                    const { connectionUri: uri, url } = pair.status === 0 ? JSON.parse(pair.stdout) : {};
                     if (uri?.startsWith('relay://')) {
                       const id = decodeURIComponent(new URL(uri).pathname.slice(1));
-                      if (!s.serverId || id === s.serverId) show('中继连接地址', uri);
+                      if (!s.serverId || id === s.serverId) {
+                        show('中继连接地址', uri);
+                        if (typeof url === 'string' && ['http:', 'https:'].includes(new URL(url).protocol)) show('网页配对链接', url);
+                      }
                     }
                   } catch {}
                 }
