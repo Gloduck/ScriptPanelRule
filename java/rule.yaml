@@ -10,6 +10,36 @@ description: 并行安装 OpenJDK（Temurin）和 GraalVM Community JDK，查看
 platforms: [windows, macos, linux]
 
 templates:
+  listBuilds:
+    inputs: [system, distribution, arch]
+    steps:
+      - id: packages  # 查询适合本机的发行包
+        use: httpRequest
+        params:
+          method: GET
+          url: https://api.foojay.io/disco/v3.0/packages
+          query:
+            distribution: {expr: 'inputs.distribution'}
+            operating_system: {expr: 'inputs.system.platform'}
+            architecture: {expr: 'inputs.arch'}
+            libc_type: {expr: 'inputs.system.libc'}
+            archive_type: {expr: 'if(inputs.system.platform == "windows", "zip", "tar.gz")'}
+            package_type: jdk
+            release_status: ga
+            directly_downloadable: true
+      - id: queryFailed  # 查询失败就停止安装
+        when: {expr: 'steps.packages.statusCode != 200'}
+        finish:
+          result: failed
+          message: 查询 JDK 发行包失败
+      - id: builds  # 从响应中取出构建列表
+        value: {expr: 'parseJson(steps.packages.body).result'}
+      - id: invalid
+        when: {expr: 'typeOf(steps.builds) != "array"'}
+        finish: {result: failed, message: JDK 发行包清单格式有误。}
+    outputs:
+      builds: {expr: 'steps.builds'}
+
   changeEnv:
     inputs: [scope, name, mode, value]
     steps:
@@ -284,27 +314,15 @@ functions:
             title: {expr: 'if(steps.system.isAdmin, "设置系统级 JDK 环境变量", "设置当前用户的 JDK 环境变量")'}
             type: bool
             default: false
-      - id: packages  # 查询适合本机的发行包
-        use: httpRequest
-        params:
-          method: GET
-          url: https://api.foojay.io/disco/v3.0/packages
-          query:
-            distribution: {expr: 'steps.form.distribution'}
-            operating_system: {expr: 'steps.system.platform'}
-            architecture: {expr: 'steps.system.architecture'}
-            libc_type: {expr: 'steps.system.libc'}
-            archive_type: {expr: 'if(steps.system.platform == "windows", "zip", "tar.gz")'}
-            package_type: jdk
-            release_status: ga
-            directly_downloadable: true
-      - id: queryFailed  # 查询失败就停止安装
-        when: {expr: 'steps.packages.statusCode != 200'}
-        finish:
-          result: failed
-          message: 查询 JDK 发行包失败
-      - id: builds  # 从响应中取出构建列表
-        value: {expr: 'parseJson(steps.packages.body).result'}
+      - id: native
+        call: listBuilds
+        params: {system: {expr: 'steps.system'}, distribution: {expr: 'steps.form.distribution'}, arch: {expr: 'steps.system.architecture'}}
+      - id: compatible
+        when: {expr: 'steps.system.platform == "windows" && steps.system.architecture == "aarch64" && listLength(steps.native.builds) == 0'}
+        call: listBuilds
+        params: {system: {expr: 'steps.system'}, distribution: {expr: 'steps.form.distribution'}, arch: x64}
+      - id: builds
+        value: {expr: 'coalesce(steps.compatible.builds, steps.native.builds)'}
       - id: noBuilds  # 没有可用构建就停止安装
         when: {expr: 'listLength(steps.builds) == 0'}
         finish:

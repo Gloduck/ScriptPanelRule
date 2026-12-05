@@ -351,12 +351,20 @@ functions:
         params:
           command: uname
           args: ["-m"]
+      - id: winArmFiles
+        when: {expr: 'steps.system.platform == "windows" && steps.system.architecture == "aarch64"'}
+        value: {expr: 'first(parseJson(steps.index.body), release, release.version == steps.pick.version).files'}
+      - id: invalidFiles
+        when: {expr: 'steps.system.platform == "windows" && steps.system.architecture == "aarch64" && (typeOf(steps.winArmFiles) != "array" || !all(steps.winArmFiles, name, typeOf(name) == "string"))'}
+        finish: {result: failed, message: 所选 Node.js 版本的官方文件列表格式有误。}
+      - id: winX64
+        value: {expr: 'steps.winArmFiles != null && !any(steps.winArmFiles, name, name == "win-arm64-zip") && any(steps.winArmFiles, name, name == "win-x64-zip")'}
       - id: target  # 生成官方归档使用的平台标记
         value:
           os: {expr: 'if(steps.system.platform == "windows", "win", if(steps.system.platform == "macos", "darwin", "linux"))'}
           arch:
             expr: >-
-              if(steps.system.architecture == "aarch64", "arm64",
+              if(steps.system.architecture == "aarch64", if(steps.winX64, "x64", "arm64"),
                 if(steps.system.platform == "linux" && steps.system.architecture == "arm",
                   if(regexExtract(steps.arm.stdout, "^armv[78]l") != null, "armv7l", coalesce(regexExtract(steps.arm.stdout, "^armv6l"), "arm")),
                   steps.system.architecture))

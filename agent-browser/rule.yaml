@@ -143,9 +143,7 @@ templates:
               - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
               - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
       - id: names
-        value: {macos: darwin, windows: win32, linux: linux, aarch64: arm64, x64: x64}
-      - id: asset
-        value: {expr: 'concat("agent-browser-", steps.names[inputs.home.platform], if(inputs.home.platform == "linux" && inputs.home.libc == "musl", "-musl", ""), "-", coalesce(steps.names[inputs.home.arch], inputs.home.arch), if(inputs.home.platform == "windows", ".exe", ""))'}
+        value: {macos: darwin, windows: win32, linux: linux, aarch64: arm64}
       - id: latest
         use: httpRequest
         params: {method: HEAD, url: https://github.com/vercel-labs/agent-browser/releases/latest, followRedirects: false}
@@ -157,15 +155,32 @@ templates:
       - id: files
         use: httpRequest
         params: {method: GET, url: {expr: 'concat("https://github.com/vercel-labs/agent-browser/releases/expanded_assets/v", steps.version)'}}
+      - id: listingFailed
+        when: {expr: 'steps.files.statusCode != 200'}
+        finish: {result: failed, message: 无法读取 GitHub 发布文件清单。}
+      - id: architectures
+        value: [{expr: 'inputs.home.arch'}, x64]
+      - id: paths
+        value:
+          expr: >-
+            map(steps.architectures, arch,
+              concat("/releases/download/v", steps.version, "/agent-browser-", steps.names[inputs.home.platform],
+                if(inputs.home.platform == "linux" && inputs.home.libc == "musl", "-musl", ""), "-",
+                coalesce(steps.names[arch], arch), if(inputs.home.platform == "windows", ".exe", "")))
+      - id: entries
+        value: {expr: 'split(decodeText(steps.files.body, "UTF-8"), "</li>")'}
       - id: item
-        value: {expr: 'first(split(decodeText(steps.files.body, "UTF-8"), "</li>"), row, contains(row, concat("/releases/download/v", steps.version, "/", steps.asset, "\"")))'}
+        value: {expr: 'first(steps.entries, entry, contains(entry, concat(steps.paths[0], "\"")))'}
+      - id: compatible
+        when: {expr: 'steps.item == null && inputs.home.platform == "windows" && inputs.home.arch == "aarch64"'}
+        value: {expr: 'first(steps.entries, entry, contains(entry, concat(steps.paths[1], "\"")))'}
+      - id: binaryUrl
+        value: {expr: 'concat("https://github.com/vercel-labs/agent-browser", if(steps.compatible != null, steps.paths[1], steps.paths[0]))'}
       - id: digest
-        value: {expr: 'regexExtract(coalesce(steps.item, ""), "sha256:([0-9a-f]{64})", 1)'}
+        value: {expr: 'regexExtract(coalesce(steps.item, coalesce(steps.compatible, "")), "sha256:([0-9a-f]{64})([^[:alnum:]]|$)", 1)'}
       - id: unsupported
         when: {expr: 'steps.digest == null'}
-        finish: {result: failed, message: {expr: 'concat("没有找到当前平台的正式版或 SHA-256：", steps.asset)'}}
-      - id: binaryUrl
-        value: {expr: 'concat("https://github.com/vercel-labs/agent-browser/releases/download/v", steps.version, "/", steps.asset)'}
+        finish: {result: failed, message: {expr: 'concat("没有找到当前平台的正式版或 SHA-256：", fileName("linux", steps.binaryUrl))'}}
       # 原生命令 skills get 依赖同版本 npm 包中的资源文件。
       - id: npm
         use: httpRequest

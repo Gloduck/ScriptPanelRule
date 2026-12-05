@@ -320,10 +320,6 @@ templates:
         value: {expr: 'if(inputs.home.platform == "macos", "darwin", inputs.home.platform)'}
       - id: archNames
         value: {x64: amd64, x86: "386", aarch64: arm64}
-      - id: arch
-        value: {expr: 'coalesce(steps.archNames[inputs.home.architecture], inputs.home.architecture)'}
-      - id: name
-        value: {expr: 'concat("cloudflared-", steps.platform, "-", steps.arch, if(steps.platform == "windows", ".exe", if(steps.platform == "darwin", ".tgz", "")))'}
       - id: latest
         use: httpRequest
         params:
@@ -343,19 +339,35 @@ templates:
       - id: assets
         use: httpRequest
         params: {method: GET, url: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/expanded_assets/", steps.version)'}}
+      - id: listingFailed
+        when: {expr: 'steps.assets.statusCode != 200'}
+        finish: {result: failed, message: 无法读取 GitHub 发布文件清单。}
+      - id: architectures
+        value: [{expr: 'inputs.home.architecture'}, x64]
+      - id: paths
+        value:
+          expr: >-
+            map(steps.architectures, arch,
+              concat("/releases/download/", steps.version, "/cloudflared-", steps.platform, "-",
+                coalesce(steps.archNames[arch], arch), if(steps.platform == "windows", ".exe", if(steps.platform == "darwin", ".tgz", ""))))
+      - id: entries
+        value: {expr: 'split(decodeText(steps.assets.body, "UTF-8"), "</li>")'}
       - id: asset
-        value: {expr: 'first(split(decodeText(steps.assets.body, "utf-8"), "</li>"), entry, contains(entry, concat("/releases/download/", steps.version, "/", steps.name, "\"")))'}
+        value: {expr: 'first(steps.entries, entry, contains(entry, concat(steps.paths[0], "\"")))'}
+      - id: compatible
+        when: {expr: 'steps.asset == null && inputs.home.platform == "windows" && inputs.home.architecture == "aarch64"'}
+        value: {expr: 'first(steps.entries, entry, contains(entry, concat(steps.paths[1], "\"")))'}
+      - id: packageUrl
+        value: {expr: 'concat("https://github.com/cloudflare/cloudflared", if(steps.compatible != null, steps.paths[1], steps.paths[0]))'}
       - id: digest
-        value: {expr: 'regexExtract(coalesce(steps.asset, ""), "sha256:([0-9a-f]{64})", 1)'}
+        value: {expr: 'regexExtract(coalesce(steps.asset, coalesce(steps.compatible, "")), "sha256:([0-9a-f]{64})([^[:alnum:]]|$)", 1)'}
       - id: unavailable
         when: {expr: 'steps.digest == null'}
-        finish: {result: failed, message: {expr: 'concat("未找到 ", steps.version, " 的安装包或 SHA-256：", steps.name)'}}
-      - id: packageUrl
-        value: {expr: 'concat("https://github.com/cloudflare/cloudflared/releases/download/", steps.version, "/", steps.name)'}
+        finish: {result: failed, message: {expr: 'concat("未找到 ", steps.version, " 的安装包或 SHA-256：", fileName("linux", steps.packageUrl))'}}
     outputs:
       version: {expr: 'steps.version'}
       digest: {expr: 'steps.digest'}
-      name: {expr: 'steps.name'}
+      name: {expr: 'fileName("linux", steps.packageUrl)'}
       url: {expr: 'steps.packageUrl'}
 
   downloadRelease:
