@@ -652,9 +652,26 @@ templates:
       - id: noAsset
         when: {expr: 'steps.sums.statusCode != 200 || steps.line == null'}
         finish: {result: failed, message: {expr: 'concat("官方校验清单中未找到 ", steps.name)'}}
+      - id: network
+        fields:
+          - key: proxy
+            title: GitHub 安装包下载代理
+            type: select
+            required: true
+            default: direct
+            options:
+              - {label: 直连, value: direct}
+              - {label: 主站 IPv4（gh-proxy.org）, value: gh-proxy.org}
+              - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
+              - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
+              - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
       - id: archive
         use: downloadFile
-        params: {url: {expr: 'concat(steps.url, steps.name)'}, name: {expr: 'steps.name'}, destination: {expr: 'inputs.stage'}, sha256: {expr: 'regexExtract(steps.line, "^[[:xdigit:]]{64}")'}}
+        params:
+          url: {expr: 'concat(if(steps.network.proxy == "direct", "", concat("https://", steps.network.proxy, "/")), steps.url, steps.name)'}
+          name: {expr: 'steps.name'}
+          destination: {expr: 'inputs.stage'}
+          sha256: {expr: 'regexExtract(steps.line, "^[[:xdigit:]]{64}")'}
       - id: unpack
         use: extractArchive
         params:
