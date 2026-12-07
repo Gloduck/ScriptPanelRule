@@ -1,4 +1,4 @@
-# 安装登记按当前权限保存；每个账号管理自己的隧道和 Cloudflare API Token。
+# 安装目录记录、隧道和 Cloudflare API Token 均由当前账号管理。
 id: cloudflared
 title: Cloudflared 隧道
 icon: |-
@@ -12,20 +12,10 @@ platforms: [windows, macos, linux]
 
 templates:
   record:
-    inputs: [system, scope]
+    inputs: [system]
     steps:
-      - id: programData
-        when: {expr: 'inputs.scope == "system" && inputs.system.platform == "windows"'}
-        use: getEnv
-        params:
-          scope: run
-          name: ProgramData
       - id: directory
-        value:
-          expr: >-
-            if(inputs.scope == "user", pathJoin(inputs.system.platform, inputs.system.userHome, ".cloudflared"),
-              if(inputs.system.platform == "windows", pathJoin("windows", steps.programData.value, "cloudflared"),
-                if(inputs.system.platform == "macos", "/Library/Application Support/cloudflared", "/etc/cloudflared")))
+        value: {expr: 'pathJoin(inputs.system.platform, inputs.system.userHome, ".cloudflared")'}
       - id: file
         use: getPathInfo
         params:
@@ -61,33 +51,30 @@ templates:
     steps:
       - id: settings
         call: settings
-      - id: record
-        call: record
-        params: {system: {expr: 'steps.settings.system'}, scope: {expr: 'steps.settings.scope'}}
+      - id: runtime
+        value: {expr: 'inputs.mode == "status" || inputs.mode == "current"'}
       - id: found
+        when: {expr: 'steps.runtime'}
         call: findCommand
-        params:
-          name: cloudflared
-          scope: {expr: 'steps.settings.scope'}
-          probeSavedPath: {expr: 'inputs.mode != "install" && steps.record.selected == ""'}
-      - id: sharedLookup
-        value: {expr: 'steps.settings.scope == "user" && steps.found.path == null && steps.record.selected == "" && (inputs.mode == "status" || inputs.mode == "current")'}
+        params: {name: cloudflared, platform: {expr: 'steps.settings.platform'}, includeRun: true, scope: user, probeSavedPath: true}
       - id: systemCommand
-        when: {expr: 'steps.sharedLookup'}
+        when: {expr: 'steps.runtime && steps.found.path == null'}
         call: findCommand
-        params: {name: cloudflared, scope: system, probeSavedPath: true}
-      - id: otherScope
-        value: {expr: 'if(steps.settings.scope == "user", "system", "user")'}
-      - id: sharedRecord
-        when: {expr: '(steps.sharedLookup && steps.systemCommand.path == null) || inputs.mode == "managed"'}
+        params: {name: cloudflared, platform: {expr: 'steps.settings.platform'}, includeRun: true, scope: system, probeSavedPath: true}
+      - id: record
+        when: {expr: '!steps.runtime || (steps.found.path == null && steps.systemCommand.path == null)'}
         call: record
-        params: {system: {expr: 'steps.settings.system'}, scope: {expr: 'steps.otherScope'}}
+        params: {system: {expr: 'steps.settings.system'}}
+      - id: local
+        when: {expr: '!steps.runtime && steps.record.selected == ""'}
+        call: findCommand
+        params: {name: cloudflared, platform: {expr: 'steps.settings.platform'}, includeRun: {expr: 'inputs.mode == "install"'}, scope: {expr: 'steps.settings.scope'}, probeSavedPath: {expr: 'inputs.mode != "install"'}}
       - id: commandPath
-        value: {expr: 'coalesce(steps.found.path, steps.systemCommand.path)'}
+        value: {expr: 'coalesce(steps.found.path, coalesce(steps.systemCommand.path, steps.local.path))'}
       - id: binDir
         value: {expr: 'if(steps.commandPath != null, pathJoin(steps.settings.platform, steps.commandPath, ".."), "")'}
       - id: previous
-        value: {expr: 'if(steps.record.selected != "", steps.record.selected, steps.binDir)'}
+        value: {expr: 'if(coalesce(steps.record.selected, "") != "", steps.record.selected, steps.binDir)'}
       - id: form
         when: {expr: 'inputs.mode == "choose" || inputs.mode == "install"'}
         fields:
@@ -104,7 +91,7 @@ templates:
       - id: usePath
         value: {expr: 'steps.commandPath != null && (inputs.mode == "status" || inputs.mode == "current" || (inputs.mode == "managed" && steps.record.selected == ""))'}
       - id: dir
-        value: {expr: 'if(steps.form.directory != null, steps.form.directory, if(steps.usePath, steps.binDir, if(steps.previous == "" && steps.settings.scope == "user", coalesce(steps.sharedRecord.selected, ""), steps.previous)))'}
+        value: {expr: 'if(steps.form.directory != null, steps.form.directory, if(steps.usePath, steps.binDir, steps.previous))'}
       - id: unconfigured
         when: {expr: 'steps.dir == "" && inputs.mode == "status"'}
         finish:
@@ -123,21 +110,18 @@ templates:
         when: {expr: 'steps.exe.type == "link" && steps.exe.realPath != null'}
         use: commandExists
         params: {command: {expr: 'steps.exe.absolutePath'}}
+      - id: otherScope
+        value: {expr: 'if(steps.settings.scope == "user", "system", "user")'}
       - id: otherPath
-        when: {expr: 'inputs.mode == "managed" && steps.exe.exists'}
+        when: {expr: 'inputs.mode == "managed"'}
         use: getEnv
         params: {scope: {expr: 'steps.otherScope'}, name: PATH}
-      - id: sharedFile
-        when: {expr: 'steps.otherPath != null && steps.sharedRecord.selected != ""'}
-        use: getPathInfo
-        params: {path: {expr: 'pathJoin(steps.settings.platform, steps.sharedRecord.selected, executableName(steps.settings.platform, "cloudflared"))'}}
       - id: protected
         when:
           expr: >-
-            steps.otherPath != null && (
-              (steps.exe.realPath != null && steps.sharedFile.realPath != null && pathEquals(steps.settings.platform, steps.exe.realPath, steps.sharedFile.realPath)) ||
-              pathListContains(steps.settings.platform, coalesce(steps.otherPath.rawValue, ""), steps.dir) ||
-              (steps.exe.realPath != null && pathListContains(steps.settings.platform, coalesce(steps.otherPath.rawValue, ""), pathJoin(steps.settings.platform, steps.exe.realPath, ".."))))
+            steps.otherPath.exists == true && (
+              pathListContains(steps.settings.platform, steps.otherPath.value, steps.dir) ||
+              (steps.exe.realPath != null && pathListContains(steps.settings.platform, steps.otherPath.value, pathJoin(steps.settings.platform, steps.exe.realPath, ".."))))
         finish:
           result: failed
           message: {expr: 'if(steps.otherScope == "system", "此程序已在系统范围登记，请以管理员身份维护。", "当前账号的用户范围已登记此程序，请检查用户登记后再维护。")'}
@@ -166,10 +150,14 @@ templates:
         when: {expr: 'steps.legacy && !pathEquals(steps.settings.platform, steps.record.selected, steps.dir)'}
         use: getEnv
         params: {scope: user, name: PATH}
+      - id: legacyRecord  # 仅在旧版数据目录需要核对归属时读取个人登记。
+        when: {expr: 'steps.legacy && steps.record == null && !pathListContains(steps.settings.platform, coalesce(steps.personalPath.rawValue, ""), steps.dir)'}
+        call: record
+        params: {system: {expr: 'steps.settings.system'}}
       - id: data
         value:
           expr: >-
-            if(steps.legacy && (pathEquals(steps.settings.platform, steps.record.selected, steps.dir) ||
+            if(steps.legacy && (pathEquals(steps.settings.platform, coalesce(steps.record.selected, steps.legacyRecord.selected), steps.dir) ||
               pathListContains(steps.settings.platform, coalesce(steps.personalPath.rawValue, ""), steps.dir)),
               steps.dir, steps.settings.dir)
     outputs:
@@ -204,20 +192,30 @@ templates:
         params: {name: {expr: 'inputs.name'}, scope: {expr: 'inputs.scope'}, mode: {expr: 'if(steps.before.isExpanded, "setExpanded", "set")'}, value: {expr: 'steps.before.rawValue'}}
 
   findCommand:
-    inputs: [name, scope, probeSavedPath]
+    inputs: [name, platform, scope, includeRun, probeSavedPath]
     steps:
       - id: current
+        when: {expr: 'inputs.includeRun'}
         use: commandExists
         params:
           command: {expr: 'inputs.name'}
       - id: saved
-        when: {expr: '!steps.current.exists && inputs.probeSavedPath'}
+        when: {expr: 'steps.current.exists != true && inputs.probeSavedPath'}
         use: getEnv
         params:
           scope: {expr: 'inputs.scope'}
           name: PATH
+      - id: separator
+        value: {expr: 'if(inputs.platform == "windows", ";", ":")'}
+      - id: searchPath  # 维护时只查本范围登记的固定目录，跳过继承项。
+        when: {expr: 'steps.saved.exists == true'}
+        value:
+          expr: >-
+            if(inputs.includeRun, steps.saved.value,
+              join(filter(split(steps.saved.value, steps.separator), dir,
+                pathListContains(inputs.platform, steps.saved.rawValue, dir)), steps.separator))
       - id: original
-        when: {expr: 'coalesce(steps.saved.value, "") != ""'}
+        when: {expr: 'coalesce(steps.searchPath, "") != ""'}
         use: getEnv
         params:
           scope: run
@@ -229,7 +227,7 @@ templates:
           scope: run
           name: PATH
           mode: set
-          value: {expr: 'steps.saved.value'}
+          value: {expr: 'steps.searchPath'}
       - id: persisted
         when: {expr: 'steps.original != null'}
         use: commandExists
@@ -374,14 +372,6 @@ templates:
         params:
           path: {expr: 'inputs.home.preference'}
           content: {expr: 'inputs.home.saved'}
-      - id: restoreShared
-        rollbackFor: clear
-        when: {expr: 'inputs.home.scope == "system" && steps.restore != null'}
-        use: grantPathAccess
-        params:
-          path: {expr: 'inputs.home.preference'}
-          to: allUsers
-          access: read
       - id: folder
         when: {expr: '!inputs.uninstall && !inputs.home.addToPath'}
         use: createDirectory
@@ -394,20 +384,6 @@ templates:
           path: {expr: 'inputs.home.preference'}
           content: {expr: 'inputs.home.dir'}
           overwrite: {expr: 'inputs.home.saved != null'}
-      - id: shareDirectory
-        when: {expr: 'inputs.home.scope == "system" && steps.folder != null'}
-        use: grantPathAccess
-        params:
-          path: {expr: 'inputs.home.settings'}
-          to: allUsers
-          access: read
-      - id: shareRecord
-        when: {expr: 'inputs.home.scope == "system" && steps.folder != null'}
-        use: grantPathAccess
-        params:
-          path: {expr: 'inputs.home.preference'}
-          to: allUsers
-          access: read
       - id: undoSave
         rollbackFor: save
         when: {expr: 'inputs.home.saved != null'}
