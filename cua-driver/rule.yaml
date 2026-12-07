@@ -241,6 +241,8 @@ templates:
         params: {action: {expr: 'inputs.action'}}
       - id: win
         value: {expr: 'steps.driver.platform == "windows"'}
+      - id: mac
+        value: {expr: 'steps.driver.platform == "macos"'}
       - id: unsupported
         when: {expr: 'inputs.action != "uninstall" && steps.driver.arch != "x64" && steps.driver.arch != "aarch64"'}
         finish: {result: failed, message: 官方独立发行版支持 x86_64 和 ARM64。}
@@ -255,14 +257,14 @@ templates:
         when: {expr: 'inputs.action != "install" && steps.driver.exe == null && steps.driver.saved == ""'}
         finish: {result: failed, message: PATH 和安装目录记录中均未找到 Cua Driver。}
       - id: app
-        when: {expr: 'inputs.action == "install" && steps.driver.platform == "macos"'}
+        when: {expr: 'steps.mac'}
         use: getPathInfo
         params: {path: /Applications/CuaDriver.app}
       - id: sharedApp
-        when: {expr: 'steps.app.exists == true'}
+        when: {expr: 'inputs.action == "install" && steps.app.exists == true'}
         finish: {result: failed, message: /Applications/CuaDriver.app 已安装。请在原安装范围中管理此应用。}
       - id: installNote
-        value: {expr: 'if(steps.win, "", concat("。", if(steps.driver.platform == "macos", "官方应用写入 /Applications/CuaDriver.app；", ""), "官方安装器会清理已有的 ~/.cua-driver-rs"))'}
+        value: {expr: 'if(steps.mac, "（应用安装在 /Applications/CuaDriver.app）", "")'}
       - id: location
         when: {expr: 'inputs.action == "install"'}
         fields:
@@ -299,19 +301,45 @@ templates:
               any(steps.contents.entries, e, !(e.name == "bin" && e.type == "directory") &&
                 !(e.type == "file" && regexExtract(e.name, "^([.]telemetry_id|[.]telemetry_install_channel|[.]installation_recorded|config[.]json|release-channel)$") != null)))
         finish: {result: failed, message: 请选择空目录或此前已卸载的独立 Driver 目录。}
-      # 通过 PATH 发现的命令也可能是单独复制的程序。只有官方安装布局才能交给卸载器。
+      - id: binInfo
+        use: getPathInfo
+        params: {path: {expr: 'steps.bin'}}
+      - id: packages
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.driver.platform, steps.root, "packages")'}}
+      - id: releases
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.driver.platform, steps.packages.absolutePath, "releases")'}}
+      - id: current
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.driver.platform, steps.packages.absolutePath, "current")'}}
       - id: package
-        when: {expr: 'inputs.action != "install"'}
         use: getPathInfo
         params:
-          path: {expr: 'if(steps.driver.platform == "macos", "/Applications/CuaDriver.app/Contents/MacOS/cua-driver", pathJoin(steps.driver.platform, steps.root, "packages", "current", executableName(steps.driver.platform, "cua-driver")))'}
+          path: {expr: 'if(steps.mac, "/Applications/CuaDriver.app/Contents/MacOS/cua-driver", pathJoin(steps.driver.platform, steps.current.absolutePath, executableName(steps.driver.platform, "cua-driver")))'}
+      - id: registered
+        value:
+          expr: >-
+            steps.entry.realPath != null && pathEquals(steps.driver.platform, steps.entry.realPath, steps.package.realPath) &&
+            if(steps.win, steps.binInfo.type == "link" && pathEquals("windows", steps.binInfo.realPath, steps.current.realPath),
+              steps.binInfo.type == "directory" && steps.entry.type == "link") &&
+            if(steps.mac, steps.app.type == "directory" && pathEquals("macos", steps.package.realPath, steps.package.absolutePath),
+              steps.packages.type == "directory" && steps.releases.type == "directory" && steps.current.type == "link" &&
+              pathEquals(steps.driver.platform, pathJoin(steps.driver.platform, steps.current.realPath, ".."), steps.releases.realPath) &&
+              pathEquals(steps.driver.platform, steps.package.realPath, pathJoin(steps.driver.platform, steps.current.realPath, executableName(steps.driver.platform, "cua-driver"))))
       - id: external
         when:
           expr: >-
-            inputs.action != "install" &&
-            ((steps.driver.saved == "" && !pathEquals(steps.driver.platform, steps.driver.exe, steps.executable)) ||
-             (steps.entry.realPath != null && !pathEquals(steps.driver.platform, steps.entry.realPath, steps.package.realPath)))
-        finish: {result: failed, message: {expr: 'concat("此命令不属于可管理的独立 Driver 安装，请通过原安装方式维护：", coalesce(steps.driver.exe, steps.executable))'}}
+            inputs.action != "install" && !steps.registered &&
+            (inputs.action == "upgrade" || steps.entry.exists || steps.packages.exists || (steps.mac && steps.app.exists) || steps.binInfo.type == "link")
+        finish: {result: failed, message: 无法核实独立 Driver 的发行包和命令入口，请通过原安装方式维护。}
+      - id: winBin
+        when: {expr: 'steps.win && inputs.action == "install" && steps.binInfo.type == "directory"'}
+        use: listDirectory
+        params: {path: {expr: 'steps.bin'}}
+      - id: occupiedBin
+        when: {expr: 'steps.winBin != null && listLength(steps.winBin.entries) > 0'}
+        finish: {result: failed, message: Windows 需要用空的 bin 目录建立命令联接。}
       - id: maintenance
         value: {expr: 'inputs.action != "install"'}
       - id: otherScope
@@ -323,39 +351,87 @@ templates:
       - id: otherInstall
         when: {expr: 'steps.otherPath.exists == true && pathListContains(steps.driver.platform, steps.otherPath.value, steps.bin)'}
         finish: {result: failed, message: 另一权限范围仍在使用此目录，请在对应范围中管理安装。}
-      - id: machineRemove
-        value: {expr: 'inputs.action == "uninstall" && steps.driver.scope == "system"'}
-      - id: binFiles
-        when: {expr: 'inputs.action == "uninstall" && steps.entry.realPath != null'}
-        use: listDirectory
-        params: {path: {expr: 'steps.bin'}}
       - id: confirm
+        title: 确认卸载
         when: {expr: 'inputs.action == "uninstall"'}
         fields:
           - key: proceed
-            title: {expr: 'concat(if(steps.machineRemove, "卸载共享 Driver 程序和安装登记？请先关闭各账号正在使用的 Driver 会话。各账号的配置、历史和 skill 将保留。", "卸载独立 Driver 并清理安装目录记录？官方卸载器会停止 Driver 进程，清理启动项、旧版 Driver 和关联的 skill 链接。"), "\n", steps.executable)'}
+            title: {expr: 'concat("卸载 Cua Driver 并清理安装登记？\n", steps.executable)'}
             type: bool
             value: false
+      - id: cancelUninstall
+        when: {expr: 'inputs.action == "uninstall" && !steps.confirm.proceed'}
+        finish: {result: success, message: 已取消卸载。}
+      - id: localPath
+        when: {expr: 'inputs.action == "uninstall"'}
+        use: getEnv
+        params: {name: PATH, scope: {expr: 'steps.driver.scope'}}
+      - id: binFiles
+        when: {expr: 'steps.localPath.exists == true && pathListContains(steps.driver.platform, steps.localPath.rawValue, steps.bin) && steps.entry.realPath != null'}
+        use: listDirectory
+        params: {path: {expr: 'steps.bin'}}
+      - id: pathOptions
+        title: 清理 PATH
+        when: {expr: 'steps.localPath.exists == true && pathListContains(steps.driver.platform, steps.localPath.rawValue, steps.bin)'}
+        fields:
           - key: removePath
-            title: {expr: 'concat("同时移除", if(steps.driver.scope == "system", "系统", "用户"), " PATH 中的目录（如有）：", steps.bin)'}
+            title: {expr: 'concat("从", if(steps.driver.scope == "system", "系统", "当前用户"), " PATH 移除 ", steps.bin, "？")'}
             type: bool
             default:
               expr: >-
-                steps.binFiles != null && all(steps.binFiles.entries, f,
-                  f.name == executableName(steps.driver.platform, "cua-driver") ||
+                steps.binFiles != null && all(steps.binFiles.entries, f, f.name == executableName(steps.driver.platform, "cua-driver") ||
                   (steps.win && f.type == "file" && (f.name == "LICENSE" || f.name == "THIRD_PARTY_NOTICES.md")))
       - id: upgradeConfirm
         when: {expr: 'inputs.action == "upgrade"'}
         fields:
           - key: proceed
-            title: {expr: 'concat("升级独立 Driver？正在使用的会话可能中断", steps.installNote, "。\n", steps.executable)'}
+            title: {expr: 'concat("升级 Cua Driver？\n", steps.executable)'}
             type: bool
             value: false
       - id: cancel
-        when: {expr: '(inputs.action == "uninstall" && !steps.confirm.proceed) || (inputs.action == "upgrade" && !steps.upgradeConfirm.proceed)'}
-        finish: {result: success, message: 已取消。}
+        when: {expr: 'inputs.action == "upgrade" && !steps.upgradeConfirm.proceed'}
+        finish: {result: success, message: 已取消升级。}
+      - id: published
+        when: {expr: 'inputs.action != "uninstall"'}
+        call: publishedVersion
+      - id: installed
+        when: {expr: 'inputs.action == "upgrade"'}
+        call: requireDriver
+        params: {driver: {expr: 'steps.driver'}}
+      - id: latest
+        when: {expr: 'steps.installed != null && steps.installed.version == concat("cua-driver ", steps.published.version)'}
+        finish: {result: success, message: {expr: 'concat("已是当前发布版本：", steps.published.version)'}}
+      - id: service
+        when: {expr: 'inputs.action != "install" && steps.entry.realPath != null'}
+        call: serviceState
+        params: {exe: {expr: 'steps.executable'}}
+      - id: busy
+        when: {expr: 'steps.service.running == true'}
+        finish: {result: failed, message: 请先停止正在运行的本机 Driver 服务。}
+      - id: work
+        when: {expr: 'inputs.action != "uninstall" || steps.registered'}
+        use: createTempDirectory
+        params: {parent: {expr: 'steps.root'}}
+      - id: cleanWork
+        rollbackFor: work
+        when: {expr: '(steps.retire == null || steps.restorePackage != null) && (steps.retireVersion == null || steps.restoreVersion != null)'}
+        use: deleteDirectory
+        params: {path: {expr: 'steps.work.path'}, recursive: true}
+      - id: appStage
+        when: {expr: 'steps.mac && (inputs.action != "uninstall" || steps.registered)'}
+        use: createTempDirectory
+        params: {parent: /Applications}
+      - id: cleanAppStage
+        rollbackFor: appStage
+        when: {expr: '(steps.previousApp == null || steps.restoreApp != null) && (steps.retire == null || steps.restorePackage != null)'}
+        use: deleteDirectory
+        params: {path: {expr: 'steps.appStage.path'}, recursive: true}
+      - id: release
+        when: {expr: 'inputs.action != "uninstall"'}
+        call: fetchRelease
+        params: {platform: {expr: 'steps.driver.platform'}, arch: {expr: 'steps.driver.arch'}, version: {expr: 'steps.published.version'}, stage: {expr: 'coalesce(steps.appStage.path, steps.work.path)'}}
       - id: path
-        when: {expr: '(inputs.action == "uninstall" && steps.confirm.removePath) || (inputs.action == "install" && steps.location.addPath)'}
+        when: {expr: '(inputs.action == "uninstall" && steps.pathOptions.removePath == true) || (inputs.action == "install" && steps.location.addPath)'}
         call: updatePath
         params:
           platform: {expr: 'steps.driver.platform'}
@@ -381,31 +457,111 @@ templates:
         when: {expr: 'steps.driver.saved != ""'}
         use: createFile
         params: {path: {expr: 'steps.driver.preference'}, content: {expr: 'steps.driver.saved'}, overwrite: true}
-      - id: scriptNeeded
-        value: {expr: 'inputs.action != "uninstall" || steps.entry.realPath != null || (steps.driver.platform != "macos" && steps.package.realPath != null)'}
-      - id: installer
-        when: {expr: 'steps.scriptNeeded && !steps.machineRemove'}
-        call: officialScript
+      - id: script
+        when: {expr: 'steps.win && steps.work != null'}
+        use: createFile
         params:
-          action: {expr: 'inputs.action'}
+          path: {expr: 'pathJoin("windows", steps.work.path, "link.ps1")'}
+          content: |
+            param([string]$Action, [string]$Source, [string]$Destination)
+            $ErrorActionPreference = 'Stop'
+            if ($Action -eq 'move') {
+              [System.IO.Directory]::Move($Source, $Destination)
+            } else {
+              New-Item -ItemType Junction -Path $Destination -Target $Source | Out-Null
+            }
+      - id: previousApp
+        when: {expr: 'steps.mac && inputs.action == "upgrade"'}
+        use: moveDirectory
+        params: {source: /Applications/CuaDriver.app, destination: {expr: 'pathJoin("macos", steps.appStage.path, "previous.app")'}}
+      - id: restoreApp
+        rollbackFor: previousApp
+        use: moveDirectory
+        params: {source: {expr: 'steps.previousApp.path'}, destination: /Applications/CuaDriver.app}
+      - id: restoreRegistration
+        rollbackFor: previousApp
+        use: runCommand
+        params: {command: /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister, args: [-f, /Applications/CuaDriver.app]}
+      - id: releasesDir
+        when: {expr: 'inputs.action != "uninstall" && !steps.mac'}
+        use: createDirectory
+        params: {path: {expr: 'steps.releases.absolutePath'}}
+      - id: undoReleases
+        rollbackFor: releasesDir
+        when: {expr: '!steps.releases.exists'}
+        use: deleteDirectory
+        params: {path: {expr: 'steps.releasesDir.path'}}
+      - id: undoPackages
+        rollbackFor: releasesDir
+        when: {expr: '!steps.packages.exists'}
+        use: deleteDirectory
+        params: {path: {expr: 'steps.packages.absolutePath'}}
+      - id: destination
+        when: {expr: 'inputs.action != "uninstall"'}
+        value: {expr: 'if(steps.mac, "/Applications/CuaDriver.app", pathJoin(steps.driver.platform, steps.releasesDir.path, concat(steps.published.version, "-", steps.driver.arch)))'}
+      - id: publish
+        when: {expr: 'inputs.action != "uninstall"'}
+        use: moveDirectory
+        params: {source: {expr: 'steps.release.payload'}, destination: {expr: 'steps.destination'}}
+      - id: undoPublish
+        rollbackFor: publish
+        use: moveDirectory
+        params: {source: {expr: 'steps.publish.path'}, destination: {expr: 'steps.release.payload'}}
+      - id: registerApp
+        when: {expr: 'steps.mac && inputs.action != "uninstall"'}
+        use: runCommand
+        params: {command: /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister, args: [-f, /Applications/CuaDriver.app]}
+      - id: registerFailed
+        when: {expr: 'steps.registerApp != null && steps.registerApp.exitCode != 0'}
+        finish: {result: failed, message: 无法向 macOS 注册 CuaDriver.app。}
+      - id: active
+        when: {expr: '!steps.mac && inputs.action != "uninstall"'}
+        call: setLink
+        params:
           platform: {expr: 'steps.driver.platform'}
-          root: {expr: 'if(steps.driver.platform == "macos", pathJoin(steps.driver.platform, steps.driver.system.userHome, ".cua-driver"), steps.root)'}
-          bin: {expr: 'steps.bin'}
-      - id: removeMachine
-        when: {expr: 'steps.machineRemove && steps.scriptNeeded'}
-        call: removeSharedPackage
+          script: {expr: 'steps.script.path'}
+          link: {expr: 'steps.current.absolutePath'}
+          target: {expr: 'steps.publish.path'}
+          existing: {expr: 'steps.current.exists'}
+          backup: {expr: 'pathJoin(steps.driver.platform, steps.work.path, "previous-current")'}
+      - id: binDir
+        when: {expr: '!steps.win && inputs.action != "uninstall"'}
+        use: createDirectory
+        params: {path: {expr: 'steps.bin'}}
+      - id: undoBin
+        rollbackFor: binDir
+        when: {expr: '!steps.binInfo.exists'}
+        use: deleteDirectory
+        params: {path: {expr: 'steps.bin'}}
+      - id: commandLink
+        when: {expr: 'inputs.action != "uninstall"'}
+        call: setLink
         params:
-          driver: {expr: 'steps.driver'}
-          root: {expr: 'steps.root'}
-          bin: {expr: 'steps.bin'}
-          entry: {expr: 'steps.entry'}
-          package: {expr: 'steps.package'}
-      - id: after
-        use: getPathInfo
-        params: {path: {expr: 'steps.executable'}}
-      - id: remaining
-        when: {expr: 'inputs.action == "uninstall" && steps.after.realPath != null'}
-        finish: {result: failed, message: {expr: 'concat("卸载后入口仍可用：", steps.executable)'}}
+          platform: {expr: 'steps.driver.platform'}
+          script: {expr: 'steps.script.path'}
+          link: {expr: 'if(steps.win, steps.bin, steps.executable)'}
+          target: {expr: 'if(steps.win, steps.current.absolutePath, steps.package.absolutePath)'}
+          existing: {expr: 'if(steps.win, steps.binInfo.exists, steps.entry.exists)'}
+          backup: {expr: 'pathJoin(steps.driver.platform, steps.work.path, "previous-entry")'}
+      - id: hideEntry
+        when: {expr: 'inputs.action == "uninstall" && if(steps.win, steps.binInfo.type == "link", steps.entry.type == "link")'}
+        call: linkAction
+        params:
+          platform: {expr: 'steps.driver.platform'}
+          script: {expr: 'steps.script.path'}
+          action: move
+          source: {expr: 'if(steps.win, steps.bin, steps.executable)'}
+          destination: {expr: 'pathJoin(steps.driver.platform, steps.work.path, "previous-entry")'}
+      - id: retire
+        when: {expr: 'inputs.action == "uninstall" && steps.package.realPath != null'}
+        use: moveDirectory
+        params:
+          source: {expr: 'if(steps.mac, "/Applications/CuaDriver.app", steps.packages.absolutePath)'}
+          destination: {expr: 'pathJoin(steps.driver.platform, coalesce(steps.appStage.path, steps.work.path), "retired")'}
+      - id: restorePackage
+        rollbackFor: retire
+        use: moveDirectory
+        params: {source: {expr: 'steps.retire.path'}, destination: {expr: 'if(steps.mac, "/Applications/CuaDriver.app", steps.packages.absolutePath)'}}
       - id: clear
         when: {expr: 'steps.driver.saved != "" && (inputs.action == "uninstall" || (inputs.action == "install" && steps.location.addPath))'}
         use: deleteFile
@@ -414,21 +570,9 @@ templates:
         rollbackFor: clear
         use: createFile
         params: {path: {expr: 'steps.driver.preference'}, content: {expr: 'steps.driver.saved'}, overwrite: true}
-      # 官方 Unix 卸载器只移除默认目录里的命令链接，自选目录的失效链接在此清理。
-      - id: removeLink
-        when: {expr: 'inputs.action == "uninstall" && !steps.win && steps.after.type == "link" && steps.after.realPath == null'}
-        use: deleteFile
-        params: {path: {expr: 'steps.executable'}}
-      - id: removeJunction
-        when: {expr: 'steps.machineRemove && steps.removeMachine.junction == true'}
-        use: deleteFile
-        params: {path: {expr: 'steps.bin'}}
       - id: removed
         when: {expr: 'inputs.action == "uninstall"'}
         finish: {result: success, message: 已清理独立 Cua Driver 及其安装登记。}
-      - id: incomplete
-        when: {expr: 'steps.after.realPath == null'}
-        finish: {result: failed, message: 官方脚本已退出，但安装目录中未找到 Cua Driver。}
       - id: share
         when: {expr: 'steps.driver.scope == "system"'}
         call: shareProgram
@@ -437,6 +581,14 @@ templates:
         call: requireDriver
         params:
           driver: {exe: {expr: 'steps.executable'}, platform: {expr: 'steps.driver.platform'}}
+      - id: retireVersion
+        when: {expr: 'inputs.action == "upgrade" && !steps.mac'}
+        use: moveDirectory
+        params: {source: {expr: 'steps.current.realPath'}, destination: {expr: 'pathJoin(steps.driver.platform, steps.work.path, "retired-version")'}}
+      - id: restoreVersion
+        rollbackFor: retireVersion
+        use: moveDirectory
+        params: {source: {expr: 'steps.retireVersion.path'}, destination: {expr: 'steps.current.realPath'}}
       - id: done
         finish: {result: success, message: {expr: 'concat(steps.result.version, "\n", steps.executable)'}}
 
@@ -464,107 +616,133 @@ templates:
         when: {expr: 'steps.access.canExecute == false'}
         finish: {result: failed, message: 普通用户无法执行此安装目录中的 Cua Driver。}
 
-  # 官方卸载器还会清理用户进程、启动项。系统卸载只收回共享程序和命令入口。
-  removeSharedPackage:
-    inputs: [driver, root, bin, entry, package]
+  publishedVersion:
     steps:
-      - id: mac
-        value: {expr: 'inputs.driver.platform == "macos"'}
-      - id: payload
-        use: getPathInfo
-        params: {path: {expr: 'if(steps.mac, "/Applications/CuaDriver.app", pathJoin(inputs.driver.platform, inputs.root, "packages"))'}}
-      - id: releases
-        when: {expr: '!steps.mac'}
-        use: getPathInfo
-        params: {path: {expr: 'pathJoin(inputs.driver.platform, steps.payload.absolutePath, "releases")'}}
-      - id: binLink
-        when: {expr: 'inputs.driver.platform == "windows"'}
-        use: getPathInfo
-        params: {path: {expr: 'inputs.bin'}}
-      - id: unexpected
-        when:
-          expr: >-
-            steps.payload.type != "directory" || inputs.package.realPath == null ||
-            (inputs.entry.exists && !pathEquals(inputs.driver.platform, inputs.entry.realPath, inputs.package.realPath)) ||
-            (inputs.driver.platform == "windows" && steps.binLink.exists && (steps.binLink.type != "link" ||
-              !pathEquals("windows", steps.binLink.realPath, pathJoin("windows", inputs.package.realPath, "..")))) ||
-            (inputs.driver.platform != "windows" && inputs.entry.exists && inputs.entry.type != "link") ||
-            (steps.mac && (inputs.entry.type != "link" || !pathEquals("macos", inputs.package.realPath, "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"))) ||
-            (!steps.mac && (steps.releases.type != "directory" || !pathEquals(inputs.driver.platform, pathJoin(inputs.driver.platform, inputs.package.realPath, "..", ".."), steps.releases.realPath)))
-        finish: {result: failed, message: 共享发行包的位置无法核实，请检查安装目录及命令链接。}
-      - id: stage
-        use: createTempDirectory
-        params: {parent: {expr: 'pathJoin(inputs.driver.platform, steps.payload.absolutePath, "..")'}}
-      - id: move
-        use: moveDirectory
-        params: {source: {expr: 'steps.payload.absolutePath'}, destination: {expr: 'pathJoin(inputs.driver.platform, steps.stage.path, "package")'}}
-      - id: restore
-        rollbackFor: move
-        use: moveDirectory
-        params: {source: {expr: 'steps.move.path'}, destination: {expr: 'steps.payload.absolutePath'}}
+      - id: published
+        use: httpRequest
+        params: {method: GET, url: https://raw.githubusercontent.com/trycua/cua/main/.github/release-state/cua-driver-rs-published-version}
+      - id: version
+        value: {expr: 'regexExtract(trim(decodeText(steps.published.body, "UTF-8")), "^[0-9]+[.][0-9]+[.][0-9]+$")'}
+      - id: noVersion
+        when: {expr: 'steps.published.statusCode != 200 || steps.version == null'}
+        finish: {result: failed, message: 无法读取官方已发布的 Cua Driver 版本。}
     outputs:
-      junction: {expr: 'steps.binLink.type == "link"'}
+      version: {expr: 'steps.version'}
 
-  officialScript:
-    inputs: [action, platform, root, bin]
+  fetchRelease:
+    inputs: [platform, arch, stage, version]
     steps:
-      - id: win
-        value: {expr: 'inputs.platform == "windows"'}
-      - id: packageHome
-        use: setEnv
-        params: {scope: run, name: CUA_DRIVER_RS_HOME, value: {expr: 'inputs.root'}}
-      - id: uninstallHome
-        when: {expr: 'inputs.action == "uninstall" && !steps.win'}
-        use: setEnv
-        params: {scope: run, name: CUA_DRIVER_HOME, value: {expr: 'inputs.root'}}
-      - id: binDir
-        use: setEnv
-        params: {scope: run, name: CUA_DRIVER_RS_INSTALL_DIR, value: {expr: 'inputs.bin'}}
-      - id: windowsForce
-        when: {expr: 'steps.win && inputs.action == "uninstall"'}
-        use: setEnv
-        params:
-          scope: run
-          mode: set
-          name: CUA_DRIVER_RS_UNINSTALL_FORCE
-          value: "1"
-      - id: preserveUserData
-        when: {expr: 'steps.win && inputs.action == "uninstall"'}
-        use: setEnv
-        params: {scope: run, name: CUA_DRIVER_RS_UNINSTALL_PURGE, value: "0"}
-      - id: scriptName
-        value: {expr: 'concat(if(inputs.action == "uninstall", "uninstall", "install"), if(steps.win, ".ps1", ".sh"))'}
-      - id: script
-        use: downloadFile
-        params:
-          url: {expr: 'concat("https://cua.ai/driver/", steps.scriptName)'}
-          name: {expr: 'steps.scriptName'}
-      - id: removeScript
-        rollbackFor: script
-        use: deleteDirectory
-        params:
-          path: {expr: 'steps.script.tempDirectory'}
-          recursive: true
-      - id: argv
+      - id: url
+        value: {expr: 'concat("https://github.com/trycua/cua/releases/download/cua-driver-rs-v", inputs.version, "/")'}
+      - id: name
         value:
-          unixInstall: [{expr: 'steps.script.path'}, "--no-connect", "--no-test", "--no-modify-path"]
-          unixRemove: [{expr: 'steps.script.path'}]
-          winInstall: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", Bypass, "-File", {expr: 'steps.script.path'}, "-NoConnect", "-NoTest", "-NoAutoStart", "-NoPathUpdate"]
-          winRemove: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", Bypass, "-File", {expr: 'steps.script.path'}]
-      - id: run
+          expr: >-
+            concat("cua-driver-rs-", inputs.version, "-",
+              if(inputs.platform == "macos", "darwin-universal.tar.gz",
+                concat(inputs.platform, "-", if(inputs.arch == "x64", "x86_64", "arm64"),
+                  if(inputs.platform == "windows", ".zip", "-binary.tar.gz"))))
+      - id: sums
+        use: httpRequest
+        params: {method: GET, url: {expr: 'concat(steps.url, "SHA256SUMS")'}}
+      - id: line
+        value:
+          expr: >-
+            first(split(decodeText(steps.sums.body, "UTF-8"), "\n"), line,
+              regexExtract(line, "^([[:xdigit:]]{64})[[:blank:]]+[*]?([^*[:space:]]+)[[:space:]]*$", 2) == steps.name)
+      - id: noAsset
+        when: {expr: 'steps.sums.statusCode != 200 || steps.line == null'}
+        finish: {result: failed, message: {expr: 'concat("官方校验清单中未找到 ", steps.name)'}}
+      - id: archive
+        use: downloadFile
+        params: {url: {expr: 'concat(steps.url, steps.name)'}, name: {expr: 'steps.name'}, destination: {expr: 'inputs.stage'}, sha256: {expr: 'regexExtract(steps.line, "^[[:xdigit:]]{64}")'}}
+      - id: unpack
+        use: extractArchive
+        params:
+          path: {expr: 'steps.archive.path'}
+          destination: {expr: 'pathJoin(inputs.platform, inputs.stage, "release")'}
+          stripRoot: {expr: 'inputs.platform != "linux"'}
+      - id: payload
+        value: {expr: 'if(inputs.platform == "macos", pathJoin("macos", steps.unpack.path, "CuaDriver.app"), steps.unpack.path)'}
+      - id: binary
+        value: {expr: 'pathJoin(inputs.platform, steps.payload, if(inputs.platform == "macos", "Contents/MacOS/cua-driver", executableName(inputs.platform, "cua-driver")))'}
+      - id: signature
+        when: {expr: 'inputs.platform == "macos"'}
         use: runCommand
         params:
-          command: {expr: 'if(steps.win, "powershell.exe", "/bin/bash")'}
-          args:
-            expr: >-
-              if(steps.win,
-                if(inputs.action == "uninstall", steps.argv.winRemove, steps.argv.winInstall),
-                if(inputs.action == "uninstall", steps.argv.unixRemove, steps.argv.unixInstall))
+          command: /bin/sh
+          args: [-ec, '/usr/bin/codesign --verify --deep --strict "$1" && test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$1/Contents/Info.plist")" = com.trycua.driver', verify, {expr: 'steps.payload'}]
+      - id: windowsVerify
+        when: {expr: 'inputs.platform == "windows"'}
+        use: createFile
+        params:
+          path: {expr: 'pathJoin("windows", inputs.stage, "verify.ps1")'}
+          content: |
+            param([string]$Directory)
+            $ErrorActionPreference = 'Stop'
+            foreach ($file in Get-ChildItem -LiteralPath $Directory -Filter *.exe -File -Recurse) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+              if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN="?Cua AI, Inc\."?') {
+                throw "Invalid Cua publisher signature: $($file.Name)"
+              }
+            }
+      - id: authenticode
+        when: {expr: 'inputs.platform == "windows"'}
+        use: runCommand
+        params: {command: powershell.exe, args: ["-NoProfile", "-NonInteractive", "-WindowStyle", Hidden, "-ExecutionPolicy", Bypass, "-File", {expr: 'steps.windowsVerify.path'}, {expr: 'steps.payload'}]}
+      - id: signatureFailed
+        when: {expr: '(steps.signature != null && steps.signature.exitCode != 0) || (steps.authenticode != null && steps.authenticode.exitCode != 0)'}
+        finish: {result: failed, message: 无法验证官方发行包的程序签名。}
+      - id: verify
+        use: runCommand
+        params: {command: {expr: 'steps.binary'}, args: ["--version"]}
+      - id: badVersion
+        when: {expr: 'steps.verify.exitCode != 0 || trim(steps.verify.stdout) != concat("cua-driver ", inputs.version)'}
+        finish: {result: failed, message: 发行包中的 Cua Driver 无法运行或版本不符。}
+    outputs:
+      payload: {expr: 'steps.payload'}
+
+  # 只移动链接本身。Windows 的目录联接无需管理员权限。
+  linkAction:
+    inputs: [platform, script, action, source, destination]
+    steps:
+      - id: args
+        value:
+          windows: ["-NoProfile", "-NonInteractive", "-WindowStyle", Hidden, "-ExecutionPolicy", Bypass, "-File", {expr: 'inputs.script'}, {expr: 'inputs.action'}, {expr: 'inputs.source'}, {expr: 'inputs.destination'}]
+          restoreWin: ["-NoProfile", "-NonInteractive", "-WindowStyle", Hidden, "-ExecutionPolicy", Bypass, "-File", {expr: 'inputs.script'}, move, {expr: 'inputs.destination'}, {expr: 'inputs.source'}]
+          restoreUnix: [{expr: 'inputs.destination'}, {expr: 'inputs.source'}]
+          move: [{expr: 'inputs.source'}, {expr: 'inputs.destination'}]
+          link: ["-s", {expr: 'inputs.source'}, {expr: 'inputs.destination'}]
+      - id: change
+        use: runCommand
+        params:
+          command: {expr: 'if(inputs.platform == "windows", "powershell.exe", if(inputs.action == "move", "/bin/mv", "/bin/ln"))'}
+          args: {expr: 'if(inputs.platform == "windows", steps.args.windows, steps.args[inputs.action])'}
+      - id: restore
+        rollbackFor: change
+        when: {expr: 'inputs.action == "move" && steps.change.exitCode == 0'}
+        use: runCommand
+        params:
+          command: {expr: 'if(inputs.platform == "windows", "powershell.exe", "/bin/mv")'}
+          args: {expr: 'if(inputs.platform == "windows", steps.args.restoreWin, steps.args.restoreUnix)'}
+      - id: unlink
+        rollbackFor: change
+        when: {expr: 'inputs.action == "link" && steps.change.exitCode == 0'}
+        use: deleteFile
+        params: {path: {expr: 'inputs.destination'}}
       - id: failed
-        when: {expr: 'steps.run.exitCode != 0'}
-        finish:
-          result: failed
-          message: {expr: 'concat("官方脚本执行失败。\n", steps.run.stderr, steps.run.stdout)'}
+        when: {expr: 'steps.change.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("无法变更命令链接：", inputs.destination, "\n", steps.change.stderr)'}}
+
+  setLink:
+    inputs: [platform, link, target, backup, existing, script]
+    steps:
+      - id: backup
+        when: {expr: 'inputs.existing'}
+        call: linkAction
+        params: {platform: {expr: 'inputs.platform'}, script: {expr: 'inputs.script'}, action: move, source: {expr: 'inputs.link'}, destination: {expr: 'inputs.backup'}}
+      - id: link
+        call: linkAction
+        params: {platform: {expr: 'inputs.platform'}, script: {expr: 'inputs.script'}, action: link, source: {expr: 'inputs.target'}, destination: {expr: 'inputs.link'}}
 
 functions:
   - id: install
