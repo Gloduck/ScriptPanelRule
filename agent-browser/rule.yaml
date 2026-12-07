@@ -126,6 +126,195 @@ templates:
       saved: {expr: 'steps.saved'}
       lock: {expr: 'pathJoin(steps.sys.platform, if(!steps.sys.isAdmin, steps.sys.userHome, if(steps.sys.platform == "windows", steps.windowsRoot.value, "/etc")), ".agent-browser-install.lock")'}
 
+  externalSessions:
+    inputs: [home, dir, sessions, action]
+    steps:
+      # 仅接受连接时记录的守护进程 PID 和启动配置哈希。哈希是 uint64，保留十进制原文。
+      - id: scripts
+        value:
+          unix: |
+            set -fu
+            exe=$1; dir=$2; action=$3; names=$4; failed=0
+            IFS=' '; comma=''
+            if [ "$action" = inspect ]; then printf '['; fi
+            for item in $names; do
+              name=${item%%:*}
+              marker=$dir/$name.external-cdp
+              if [ -f "$marker" ] && [ ! -L "$marker" ]; then
+                if [ "$action" = inspect ]; then
+                  # 保留原始字节：换行、BOM 或额外内容都不是本规则写入的记录。
+                  [ "$(wc -c < "$marker")" -le 31 ] || continue
+                  record=$(sed -nE '1{/^([1-9][0-9]{0,9} (0|[1-9][0-9]{0,19})|empty [1-9][0-9]{0,9})$/p;}' "$marker")
+                  [ -n "$record" ] && printf '%s' "$record" | cmp -s - "$marker" || continue
+                  info=$("$exe" --session "$name" session info --json) || continue
+                  [ -n "$info" ] || continue
+                  set -- $record
+                  if [ "$1" = empty ]; then pid=$2; hash=null; else pid=$1; hash=$2; fi
+                  printf '%s{"reply":%s,"name":"%s","pid":%s,"hash":%s,"record":"%s"}' "$comma" "$info" "$name" "$pid" "$hash" "$record"
+                  comma=,
+                  continue
+                fi
+                if [ "$action" = prune ]; then
+                  saved=${item#*:}
+                  if printf '%s %s' "${saved%:*}" "${saved#*:}" | cmp -s - "$marker"; then
+                    rm -f "$marker" || failed=1
+                  fi
+                  continue
+                fi
+                info=$("$exe" --session "$name" session info --json) || exit 1
+                compact=$(printf '%s' "$info" | tr -d '\r\n')
+                pid=$(printf '%s' "$compact" | sed -nE 's/.*"pid"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p')
+                hash=$(printf '%s' "$compact" | sed -nE 's/.*"launchHash"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p')
+                if [ -n "$pid" ] && [ -n "$hash" ] && [ "$(cat "$marker")" = "$pid $hash" ] &&
+                    printf '%s' "$compact" | grep -Eq '"active"[[:space:]]*:[[:space:]]*true' &&
+                    printf '%s' "$compact" | grep -Eq '"browserLaunched"[[:space:]]*:[[:space:]]*true'; then
+                  result=$("$exe" --session "$name" close --json) &&
+                    printf '%s' "$result" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true' &&
+                    printf '%s' "$result" | grep -Eq '"closed"[[:space:]]*:[[:space:]]*true' &&
+                    rm -f "$marker" && { printf '已断开：%s\n' "$name"; continue; }
+                  printf '%s：断开失败。%s\n' "$name" "$result" >&2; failed=1; continue
+                fi
+              fi
+              if [ "$action" = close ]; then printf '%s：会话已变更，已跳过。\n' "$name" >&2; failed=1; fi
+            done
+            if [ "$action" = inspect ]; then printf ']'; fi
+            exit "$failed"
+          windows: |
+            param($exe, $dir, $action, $names)
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $failed = 0; $comma = ''
+            if ($action -eq 'inspect') { [Console]::Write('[') }
+            foreach ($item in ($names -split ' ' | Where-Object { $_ })) {
+              $name, $savedPid, $savedHash = $item -split ':'
+              $marker = Join-Path $dir "$name.external-cdp"
+              $file = Get-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+              if ($file -and !$file.PSIsContainer -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                if ($action -eq 'inspect' -and $file.Length -gt 31) { continue }
+                $record = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($marker))
+                if ($action -eq 'inspect') {
+                  if ($record -cnotmatch '\A(?:[1-9][0-9]{0,9} (?:0|[1-9][0-9]{0,19})|empty [1-9][0-9]{0,9})\z') { continue }
+                  $raw = (& $exe --session $name session info --json) -join "`n"
+                  if (!$LASTEXITCODE -and $raw) {
+                    $pidText, $hashText = $record -split ' '
+                    if ($pidText -eq 'empty') { $pidText = $hashText; $hashText = 'null' }
+                    [Console]::Write(('{0}{{"reply":{1},"name":"{2}","pid":{3},"hash":{4},"record":"{5}"}}' -f $comma, $raw, $name, $pidText, $hashText, $record))
+                    $comma = ','
+                  }
+                  continue
+                }
+                if ($action -eq 'prune') {
+                  if ($record -ceq "$savedPid $savedHash") { Remove-Item -LiteralPath $marker }
+                  continue
+                }
+                $raw = (& $exe --session $name session info --json) -join ''
+                if ($LASTEXITCODE) { throw "读取会话失败：$name" }
+                $data = ($raw | ConvertFrom-Json).data
+                $hash = [regex]::Match($raw, '"launchHash"\s*:\s*(\d+)').Groups[1].Value
+                if ($data.active -and $data.runtime.browserLaunched -and $hash -and
+                    ([IO.File]::ReadAllText($marker) -ceq "$($data.pid) $hash")) {
+                  $closed = & $exe --session $name close --json
+                  $reply = $closed | ConvertFrom-Json
+                  if (!$LASTEXITCODE -and $reply.success -eq $true -and $reply.data.closed -eq $true) {
+                    Remove-Item -LiteralPath $marker
+                    Write-Output "已断开：$name"; continue
+                  }
+                  [Console]::Error.WriteLine("断开失败：$name $closed"); $failed = 1; continue
+                }
+              }
+              if ($action -eq 'close') { [Console]::Error.WriteLine("会话已变更，已跳过：$name"); $failed = 1 }
+            }
+            if ($action -eq 'inspect') { [Console]::Write(']') }
+            exit $failed
+      - id: tmp
+        when: {expr: 'inputs.home.platform == "windows"'}
+        use: createTempDirectory
+      - id: ps
+        when: {expr: 'inputs.home.platform == "windows"'}
+        use: createFile
+        params: {path: {expr: 'pathJoin("windows", steps.tmp.path, "sessions.ps1")'}, content: {expr: 'concat("\uFEFF", steps.scripts.windows)'}}
+      - id: argv
+        value:
+          windows: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", Bypass, "-File", {expr: 'steps.ps.path'}, {expr: 'inputs.home.exe'}, {expr: 'inputs.dir'}, {expr: 'inputs.action'}, {expr: 'join(inputs.sessions, " ")'}]
+          unix: [-c, {expr: 'steps.scripts.unix'}, sessions, {expr: 'inputs.home.exe'}, {expr: 'inputs.dir'}, {expr: 'inputs.action'}, {expr: 'join(inputs.sessions, " ")'}]
+      - id: run
+        use: runCommand
+        params: {command: {expr: 'inputs.home.shell'}, args: {expr: 'steps.argv[if(inputs.home.platform == "windows", "windows", "unix")]'}}
+      - id: failed
+        when: {expr: 'steps.run.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat(steps.run.stdout, steps.run.stderr)'}}
+    outputs:
+      text: {expr: 'trim(steps.run.stdout)'}
+
+  connectedBrowsers:
+    steps:
+      - {id: home, call: location, params: {mode: require}}
+      - id: info
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: [session, info, "--json"]}
+      - id: locationInfo
+        when: {expr: 'steps.info.exitCode == 0'}
+        value: {expr: 'parseJson(steps.info.stdout)'}
+      - id: missing
+        when: {expr: 'steps.locationInfo.success != true || typeOf(steps.locationInfo.data.socketDir) != "string" || steps.locationInfo.data.socketDir == ""'}
+        finish: {result: failed, message: 无法取得 agent-browser 会话运行目录，请检查版本。}
+      - id: dir
+        value: {expr: 'steps.locationInfo.data.socketDir'}
+      - id: root
+        use: getPathInfo
+        params: {path: {expr: 'steps.dir'}}
+      - id: files
+        when: {expr: 'steps.root.exists'}
+        use: listDirectory
+        params: {path: {expr: 'steps.dir'}}
+      - id: names
+        value:
+          expr: >-
+            map(filter(toArray(steps.files.entries), f, f.type == "file" &&
+              regexExtract(f.name, "^[A-Za-z0-9][A-Za-z0-9_-]*[.]external-cdp$") == f.name),
+              f, fileName(steps.home.platform, f.name, ".external-cdp"))
+      - id: scan
+        when: {expr: 'listLength(steps.names) > 0'}
+        call: externalSessions
+        params: {home: {expr: 'steps.home'}, dir: {expr: 'steps.dir'}, sessions: {expr: 'steps.names'}, action: inspect}
+      # 先完整解析响应，再考虑清除记录；查询错误、身份不明和当前可重试的空进程均保留。
+      - id: rows
+        value: {expr: 'parseJson(coalesce(steps.scan.text, "[]"))'}
+      - id: checked
+        value:
+          expr: >-
+            filter(steps.rows, r, r.reply.success == true && r.reply.data.session == r.name &&
+              pathEquals(steps.home.platform, steps.dir, r.reply.data.socketDir) && r.reply.data.runtimeError == null &&
+              r.pid <= 4294967295 && (r.hash == null || r.hash <= parseJson("18446744073709551615")) &&
+              ((r.reply.data.active == false && r.reply.data.pid == null && r.reply.data.runtime == null) ||
+              (r.reply.data.active == true && typeOf(r.reply.data.pid) == "number" && r.reply.data.pid <= 4294967295 &&
+                regexExtract(toJson(r.reply.data.pid), "^[1-9][0-9]*$") == toJson(r.reply.data.pid) && typeOf(r.reply.data.runtime.browserLaunched) == "boolean")))
+      - id: obsolete
+        value:
+          expr: >-
+            filter(steps.checked, r, !r.reply.data.active || r.pid != r.reply.data.pid ||
+              (r.hash != null && r.reply.data.runtime.browserLaunched == true && typeOf(r.reply.data.runtime.launchHash) == "number" &&
+                regexExtract(toJson(r.reply.data.runtime.launchHash), "^(0|[1-9][0-9]*)$") == toJson(r.reply.data.runtime.launchHash) &&
+                r.reply.data.runtime.launchHash <= parseJson("18446744073709551615") && toJson(r.hash) != toJson(r.reply.data.runtime.launchHash)))
+      - id: stale
+        value: {expr: 'map(steps.obsolete, r, concat(r.name, ":", join(split(r.record, " "), ":")))'}
+      - id: prune
+        when: {expr: 'listLength(steps.stale) > 0'}
+        call: externalSessions
+        params: {home: {expr: 'steps.home'}, dir: {expr: 'steps.dir'}, sessions: {expr: 'steps.stale'}, action: prune}
+      - id: namesFound
+        value:
+          expr: >-
+            map(filter(steps.checked, r, r.reply.data.active && r.reply.data.runtime.browserLaunched == true && typeOf(r.reply.data.runtime.launchHash) == "number" &&
+              r.pid == r.reply.data.pid && toJson(r.hash) == toJson(r.reply.data.runtime.launchHash)), r, r.name)
+      - id: empty
+        when: {expr: 'listLength(steps.namesFound) == 0'}
+        finish: {result: success, message: 当前没有通过本规则连接且可核实的外部浏览器会话。}
+    outputs:
+      home: {expr: 'steps.home'}
+      dir: {expr: 'steps.dir'}
+      names: {expr: 'steps.namesFound'}
+
   fetch:
     inputs: [home, stage, upgrade]
     steps:
@@ -791,6 +980,128 @@ functions:
         params: {path: {expr: 'steps.begin.lock'}}
       - id: done
         finish: {result: success, message: 已卸载 agent-browser。}
+
+  - id: connectBrowser
+    title: 连接到现有浏览器
+    group: 浏览器管理
+    steps:
+      - {id: home, call: location, params: {mode: require}}
+      - id: pick
+        fields:
+          - key: mode
+            title: 浏览器需已启用远程调试
+            type: select
+            required: true
+            value: auto
+            options: [{label: 自动发现本机浏览器, value: auto}, {label: 指定本机 CDP 端口或地址, value: manual}]
+          - {key: session, title: 会话名（字母、数字、短横线或下划线）, type: input, required: true, value: browser}
+      - id: invalid
+        when: {expr: 'regexExtract(steps.pick.session, "^[A-Za-z0-9][A-Za-z0-9_-]*$") != steps.pick.session'}
+        finish: {result: failed, message: 会话名须以字母或数字开头。}
+      - id: reserved
+        when: {expr: 'equalsIgnoreCase(steps.pick.session, "dashboard")'}
+        finish: {result: failed, message: dashboard 是 agent-browser 的保留名称，请换一个会话名。}
+      - id: manual
+        when: {expr: 'steps.pick.mode == "manual"'}
+        fields:
+          - {key: target, title: 本机端口或 HTTP、WebSocket 调试地址, type: input, required: true, value: "9222"}
+      - id: target
+        when: {expr: 'steps.pick.mode == "manual"'}
+        value: {expr: 'trim(steps.manual.target)'}
+      - id: badTarget
+        when:
+          expr: >-
+            steps.pick.mode == "manual" && !if(regexExtract(steps.target, "^[0-9]+$") == steps.target,
+              toNumber(steps.target) >= 1 && toNumber(steps.target) <= 65535,
+              regexExtract(steps.target, "^(https?|wss?)://(localhost|127[.]0[.]0[.]1|\\[::1\\])(:[0-9]+)?(/[^[:space:]]*)?$") == steps.target)
+        finish: {result: failed, message: "请输入 1 至 65535 的端口，或使用 localhost、127.0.0.1、[::1] 的完整调试地址。"}
+      - id: before
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: ["--session", {expr: 'steps.pick.session'}, session, info, "--json"]}
+      - id: beforeInfo
+        when: {expr: 'steps.before.exitCode == 0'}
+        value: {expr: 'parseJson(steps.before.stdout).data'}
+      - id: unavailable
+        when: {expr: 'typeOf(steps.beforeInfo.active) != "boolean" || coalesce(steps.beforeInfo.socketDir, "") == ""'}
+        finish: {result: failed, message: 无法核对会话，请升级 agent-browser 后重试。}
+      - id: marker
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.home.platform, steps.beforeInfo.socketDir, concat(steps.pick.session, ".external-cdp"))'}}
+      - id: prior
+        when: {expr: 'steps.marker.type == "file" && steps.beforeInfo.active'}
+        use: readFile
+        params: {path: {expr: 'steps.marker.absolutePath'}, encoding: UTF-8}
+      # 连接失败时原生命令可能留下空守护进程，只有本规则记录的同一空进程可以重试。
+      - id: retry
+        value: {expr: 'steps.beforeInfo.active && steps.beforeInfo.runtime.browserLaunched == false && typeOf(steps.beforeInfo.pid) == "number" && steps.prior.content == concat("empty ", toString(steps.beforeInfo.pid))'}
+      - id: live
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: [session, list, "--json"]}
+      - id: occupied
+        when: {expr: 'steps.live.exitCode != 0 || typeOf(parseJson(steps.live.stdout).data.sessions) != "array" || any(parseJson(steps.live.stdout).data.sessions, n, equalsIgnoreCase(n, steps.pick.session) && !(n == steps.pick.session && steps.retry))'}
+        finish: {result: failed, message: 无法取得空闲的同名会话，请检查状态或换一个会话名。}
+      - id: argv
+        value:
+          auto: ["--session", {expr: 'steps.pick.session'}, "--auto-connect", tab, list, "--json"]
+          manual: ["--session", {expr: 'steps.pick.session'}, connect, {expr: 'steps.target'}, "--json"]
+      - id: attach
+        title: 请在浏览器中确认远程调试连接
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: {expr: 'steps.argv[steps.pick.mode]'}}
+      - id: attached
+        value: {expr: 'steps.attach.exitCode == 0 && parseJson(steps.attach.stdout).success == true && parseJson(steps.attach.stdout).data.confirmation_required != true'}
+      - id: info
+        use: runCommand
+        params: {command: {expr: 'steps.home.exe'}, args: ["--session", {expr: 'steps.pick.session'}, session, info, "--json"]}
+      - id: data
+        when: {expr: 'steps.info.exitCode == 0'}
+        value: {expr: 'parseJson(steps.info.stdout).data'}
+      - id: emptyDaemon
+        when: {expr: '!steps.attached && steps.data.active == true && steps.data.runtime.browserLaunched == false && typeOf(steps.data.pid) == "number"'}
+        use: createFile
+        params: {path: {expr: 'steps.marker.absolutePath'}, content: {expr: 'concat("empty ", toString(steps.data.pid))'}, overwrite: true}
+      - id: failed
+        when: {expr: '!steps.attached'}
+        finish: {result: failed, message: 连接失败。请确认浏览器已开启远程调试、地址可达，并在浏览器中允许本次连接。}
+      - id: hash
+        value: {expr: 'regexExtract(steps.info.stdout, "\"launchHash\"[[:space:]]*:[[:space:]]*([0-9]+)", 1)'}
+      - id: unverified
+        when: {expr: 'steps.data.active != true || steps.data.runtime.browserLaunched != true || typeOf(steps.data.pid) != "number" || steps.hash == null'}
+        finish: {result: failed, message: {expr: 'concat("无法核实连接记录。请用 agent-browser --session ", steps.pick.session, " session info 检查会话。")'}}
+      - id: record
+        use: createFile
+        params:
+          path: {expr: 'steps.marker.absolutePath'}
+          content: {expr: 'concat(toString(steps.data.pid), " ", steps.hash)'}
+          overwrite: true
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已连接外部浏览器。\n会话：", steps.pick.session, "\n验证：agent-browser --session ", steps.pick.session, " tab list")'}}
+
+  - id: connectionStatus
+    title: 查看连接状态
+    group: 浏览器管理
+    steps:
+      - {id: connected, call: connectedBrowsers}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("agent-browser 登记且由本规则连接的会话\n", join(map(steps.connected.names, n, concat(n, " · agent-browser --session ", n, " tab list")), "\n"))'}}
+
+  - id: disconnectBrowser
+    title: 断开连接
+    group: 浏览器管理
+    steps:
+      - {id: connected, call: connectedBrowsers}
+      - id: pick
+        fields:
+          - key: sessions
+            title: 选择要断开的外部浏览器会话
+            type: multiSelect
+            required: true
+            options: {from: {expr: 'steps.connected.names'}}
+      - id: disconnect
+        call: externalSessions
+        params: {home: {expr: 'steps.connected.home'}, dir: {expr: 'steps.connected.dir'}, sessions: {expr: 'steps.pick.sessions'}, action: close}
+      - id: done
+        finish: {result: success, message: {expr: 'steps.disconnect.text'}}
 
   - id: installBrowser
     title: 安装浏览器内核
