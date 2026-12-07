@@ -73,7 +73,7 @@ templates:
         use: getEnv
         params: {scope: {expr: 'inputs.scope'}, name: PATH}
     outputs:
-      definesHome: {expr: 'steps.home.exists'}
+      usesBin: {expr: 'steps.path.exists && pathListContains(inputs.platform, steps.path.value, inputs.paths.bin)'}
       matchesHome: {expr: 'pathEquals(inputs.platform, steps.home.value, inputs.root)'}
       fixedBin: {expr: 'steps.path.exists && pathListContains(inputs.platform, steps.path.rawValue, inputs.paths.bin)'}
       homeBin: {expr: 'steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, inputs.paths.reference)'}
@@ -345,10 +345,7 @@ functions:
           root: {expr: 'steps.pick.root'}
           paths: {expr: 'steps.paths'}
       - id: inUse
-        when:
-          expr: >-
-            steps.other.matchesHome || steps.other.fixedBin ||
-            (steps.local.matchesHome && !steps.other.definesHome && (steps.other.homeBin || steps.other.alternateBin))
+        when: {expr: 'steps.other.matchesHome || steps.other.usesBin'}
         finish: {result: failed, message: {expr: 'if(steps.system.isAdmin, "当前账号的用户级配置仍引用此 Maven，请先调整该配置。", "系统级配置仍引用此 Maven，请先调整该配置。")'}}
       - id: confirm
         title: 确认卸载
