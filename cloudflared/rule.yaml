@@ -1,4 +1,4 @@
-# 本地管理隧道。程序、域名配置和凭据放在当前安装目录；用户配置目录保存安装目录记录及 Cloudflare API Token。
+# 安装登记按当前权限保存；每个账号管理自己的隧道和 Cloudflare API Token。
 id: cloudflared
 title: Cloudflared 隧道
 icon: |-
@@ -11,6 +11,37 @@ description: 安装和管理 Cloudflared，临时分享 HTTP 服务或按域名�
 platforms: [windows, macos, linux]
 
 templates:
+  record:
+    inputs: [system, scope]
+    steps:
+      - id: programData
+        when: {expr: 'inputs.scope == "system" && inputs.system.platform == "windows"'}
+        use: getEnv
+        params:
+          scope: run
+          name: ProgramData
+      - id: directory
+        value:
+          expr: >-
+            if(inputs.scope == "user", pathJoin(inputs.system.platform, inputs.system.userHome, ".cloudflared"),
+              if(inputs.system.platform == "windows", pathJoin("windows", steps.programData.value, "cloudflared"),
+                if(inputs.system.platform == "macos", "/Library/Application Support/cloudflared", "/etc/cloudflared")))
+      - id: file
+        use: getPathInfo
+        params:
+          path: {expr: 'pathJoin(inputs.system.platform, steps.directory, "install-dir")'}
+      - id: read
+        when: {expr: 'steps.file.exists'}
+        use: readFile
+        params:
+          path: {expr: 'steps.file.absolutePath'}
+          encoding: UTF-8
+    outputs:
+      directory: {expr: 'steps.directory'}
+      path: {expr: 'steps.file.absolutePath'}
+      content: {expr: 'steps.read.content'}
+      selected: {expr: 'trim(coalesce(steps.read.content, ""))'}
+
   settings:
     steps:
       - id: system
@@ -22,59 +53,374 @@ templates:
       token: {expr: 'pathJoin(steps.system.platform, steps.dir, "api-token")'}
       platform: {expr: 'steps.system.platform'}
       architecture: {expr: 'steps.system.architecture'}
+      system: {expr: 'steps.system'}
+      scope: {expr: 'if(steps.system.isAdmin, "system", "user")'}
 
   location:
     inputs: [mode]
     steps:
       - id: settings
         call: settings
-      - id: preference
-        use: getPathInfo
-        params: {path: {expr: 'pathJoin(steps.settings.platform, steps.settings.dir, "install-dir")'}}
-      - id: saved
-        when: {expr: 'steps.preference.exists'}
-        use: readFile
-        params: {path: {expr: 'steps.preference.absolutePath'}, encoding: UTF-8}
+      - id: record
+        call: record
+        params: {system: {expr: 'steps.settings.system'}, scope: {expr: 'steps.settings.scope'}}
+      - id: found
+        call: findCommand
+        params:
+          name: cloudflared
+          scope: {expr: 'steps.settings.scope'}
+          probeSavedPath: {expr: 'inputs.mode != "install" && steps.record.selected == ""'}
+      - id: sharedLookup
+        value: {expr: 'steps.settings.scope == "user" && steps.found.path == null && steps.record.selected == "" && (inputs.mode == "status" || inputs.mode == "current")'}
+      - id: systemCommand
+        when: {expr: 'steps.sharedLookup'}
+        call: findCommand
+        params: {name: cloudflared, scope: system, probeSavedPath: true}
+      - id: otherScope
+        value: {expr: 'if(steps.settings.scope == "user", "system", "user")'}
+      - id: sharedRecord
+        when: {expr: '(steps.sharedLookup && steps.systemCommand.path == null) || inputs.mode == "managed"'}
+        call: record
+        params: {system: {expr: 'steps.settings.system'}, scope: {expr: 'steps.otherScope'}}
+      - id: commandPath
+        value: {expr: 'coalesce(steps.found.path, steps.systemCommand.path)'}
+      - id: binDir
+        value: {expr: 'if(steps.commandPath != null, pathJoin(steps.settings.platform, steps.commandPath, ".."), "")'}
       - id: previous
-        value: {expr: 'trim(coalesce(steps.saved.content, ""))'}
+        value: {expr: 'if(steps.record.selected != "", steps.record.selected, steps.binDir)'}
       - id: form
-        when: {expr: 'inputs.mode == "choose"'}
+        when: {expr: 'inputs.mode == "choose" || inputs.mode == "install"'}
         fields:
           - key: directory
-            title: {expr: 'if(steps.previous == "", "选择 Cloudflared 的安装目录", concat("选择 Cloudflared 的安装目录（当前：", steps.previous, "）"))'}
+            title: Cloudflared 安装目录
             type: file
             mode: directory
             required: true
+            value: {expr: 'steps.previous'}
+          - key: addToPath
+            title: {expr: 'if(steps.settings.scope == "system", "加入系统 PATH（不勾选则保存目录）", "加入当前用户 PATH（不勾选则保存目录）")'}
+            type: bool
+            default: false
+      - id: usePath
+        value: {expr: 'steps.commandPath != null && (inputs.mode == "status" || inputs.mode == "current" || (inputs.mode == "managed" && steps.record.selected == ""))'}
       - id: dir
-        value: {expr: 'if(inputs.mode == "choose", steps.form.directory, steps.previous)'}
+        value: {expr: 'if(steps.form.directory != null, steps.form.directory, if(steps.usePath, steps.binDir, if(steps.previous == "" && steps.settings.scope == "user", coalesce(steps.sharedRecord.selected, ""), steps.previous)))'}
       - id: unconfigured
-        when: {expr: 'inputs.mode == "status" && steps.dir == ""'}
-        finish: {result: success, message: 尚未配置 Cloudflared 安装目录。}
+        when: {expr: 'steps.dir == "" && inputs.mode == "status"'}
+        finish:
+          result: success
+          message: PATH 和已记录的安装目录中均未找到 Cloudflared。
       - id: missing
         when: {expr: 'steps.dir == ""'}
-        finish: {result: failed, message: 请先安装 Cloudflared 或选择已有安装目录。}
+        finish:
+          result: failed
+          message: 请先安装 Cloudflared 或选择已有安装目录。
       - id: exe
         use: getPathInfo
-        params: {path: {expr: 'pathJoin(steps.settings.platform, steps.dir, executableName(steps.settings.platform, "cloudflared"))'}}
+        params:
+          path: {expr: 'if(steps.usePath, steps.commandPath, pathJoin(steps.settings.platform, steps.dir, executableName(steps.settings.platform, "cloudflared")))'}
+      - id: link
+        when: {expr: 'steps.exe.type == "link" && steps.exe.realPath != null'}
+        use: commandExists
+        params: {command: {expr: 'steps.exe.absolutePath'}}
+      - id: otherPath
+        when: {expr: 'inputs.mode == "managed" && steps.exe.exists'}
+        use: getEnv
+        params: {scope: {expr: 'steps.otherScope'}, name: PATH}
+      - id: sharedFile
+        when: {expr: 'steps.otherPath != null && steps.sharedRecord.selected != ""'}
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.settings.platform, steps.sharedRecord.selected, executableName(steps.settings.platform, "cloudflared"))'}}
+      - id: protected
+        when:
+          expr: >-
+            steps.otherPath != null && (
+              (steps.exe.realPath != null && steps.sharedFile.realPath != null && pathEquals(steps.settings.platform, steps.exe.realPath, steps.sharedFile.realPath)) ||
+              pathListContains(steps.settings.platform, coalesce(steps.otherPath.rawValue, ""), steps.dir) ||
+              (steps.exe.realPath != null && pathListContains(steps.settings.platform, coalesce(steps.otherPath.rawValue, ""), pathJoin(steps.settings.platform, steps.exe.realPath, ".."))))
+        finish:
+          result: failed
+          message: {expr: 'if(steps.otherScope == "system", "此程序已在系统范围登记，请以管理员身份维护。", "当前账号的用户范围已登记此程序，请检查用户登记后再维护。")'}
+      - id: access  # 旧版把运行文件和域名配置保存在程序旁。
+        when: {expr: 'inputs.mode == "current" || inputs.mode == "managed" || inputs.mode == "status"'}
+        use: getPathInfo
+        params:
+          path: {expr: 'steps.dir'}
+      - id: readable
+        when: {expr: 'steps.access.type == "directory" || (steps.access.type == "link" && steps.access.realPath != null)'}
+        use: checkPathAccess
+        params:
+          path: {expr: 'steps.dir'}
+      - id: files
+        when: {expr: 'steps.readable.readable == true'}
+        use: listDirectory
+        params:
+          path: {expr: 'steps.dir'}
+      - id: legacy
+        value:
+          expr: >-
+            steps.settings.scope == "user" && steps.readable.writable == true && any(toArray(steps.files.entries), f,
+              (f.name == ".cloudflared-runtime" && f.type == "directory") ||
+              (f.type == "file" && regexExtract(toLower(f.name), "^[a-z0-9-]+([.][a-z0-9-]+)+[.]ya?ml$") != null))
+      - id: personalPath
+        when: {expr: 'steps.legacy && !pathEquals(steps.settings.platform, steps.record.selected, steps.dir)'}
+        use: getEnv
+        params: {scope: user, name: PATH}
+      - id: data
+        value:
+          expr: >-
+            if(steps.legacy && (pathEquals(steps.settings.platform, steps.record.selected, steps.dir) ||
+              pathListContains(steps.settings.platform, coalesce(steps.personalPath.rawValue, ""), steps.dir)),
+              steps.dir, steps.settings.dir)
     outputs:
       dir: {expr: 'steps.dir'}
-      settings: {expr: 'steps.settings.dir'}
-      preference: {expr: 'steps.preference.absolutePath'}
+      data: {expr: 'steps.data'}
+      settings: {expr: 'steps.record.directory'}
+      preference: {expr: 'steps.record.path'}
+      saved: {expr: 'steps.record.content'}
+      previous: {expr: 'if(inputs.mode == "install" && steps.record.selected == "", "", steps.previous)'}
+      addToPath: {expr: 'steps.form.addToPath == true'}
+      scope: {expr: 'steps.settings.scope'}
       platform: {expr: 'steps.settings.platform'}
       architecture: {expr: 'steps.settings.architecture'}
-      state: {expr: 'pathJoin(steps.settings.platform, steps.dir, ".cloudflared-runtime")'}
+      state: {expr: 'pathJoin(steps.settings.platform, steps.data, ".cloudflared-runtime")'}
       exe: {expr: 'steps.exe.absolutePath'}
-      installed: {expr: 'steps.exe.type == "file"'}
+      target: {expr: 'steps.exe.realPath'}
+      installed: {expr: 'steps.usePath || steps.exe.type == "file" || steps.link.exists == true'}
+      dedicated: {expr: 'steps.exe.type == "file" && steps.files != null && all(steps.files.entries, f, f.name == fileName(steps.settings.platform, steps.exe.absolutePath) || f.name == ".cloudflared-runtime")'}
 
-  saveLocation:
+  changeEnv:
+    inputs: [name, scope, mode, value]
+    steps:
+      - id: before
+        use: getEnv
+        params: {name: {expr: 'inputs.name'}, scope: {expr: 'inputs.scope'}}
+      - id: change
+        use: setEnv
+        params: {name: {expr: 'inputs.name'}, scope: {expr: 'inputs.scope'}, mode: {expr: 'inputs.mode'}, value: {expr: 'inputs.value'}}
+      - id: undo
+        rollbackFor: change
+        use: setEnv
+        params: {name: {expr: 'inputs.name'}, scope: {expr: 'inputs.scope'}, mode: {expr: 'if(steps.before.isExpanded, "setExpanded", "set")'}, value: {expr: 'steps.before.rawValue'}}
+
+  findCommand:
+    inputs: [name, scope, probeSavedPath]
+    steps:
+      - id: current
+        use: commandExists
+        params:
+          command: {expr: 'inputs.name'}
+      - id: saved
+        when: {expr: '!steps.current.exists && inputs.probeSavedPath'}
+        use: getEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: PATH
+      - id: original
+        when: {expr: 'coalesce(steps.saved.value, "") != ""'}
+        use: getEnv
+        params:
+          scope: run
+          name: PATH
+      - id: useSaved
+        when: {expr: 'steps.original != null'}
+        call: changeEnv
+        params:
+          scope: run
+          name: PATH
+          mode: set
+          value: {expr: 'steps.saved.value'}
+      - id: persisted
+        when: {expr: 'steps.original != null'}
+        use: commandExists
+        params:
+          command: {expr: 'inputs.name'}
+      - id: restore
+        when: {expr: 'steps.original != null'}
+        use: setEnv
+        params:
+          scope: run
+          name: PATH
+          mode: set
+          value: {expr: 'steps.original.value'}
+    outputs:
+      path: {expr: 'coalesce(steps.current.path, steps.persisted.path)'}
+
+  updatePath:
+    inputs: [platform, scope, directory, previous, enabled]
+    steps:
+      - id: path
+        when: {expr: 'inputs.enabled || coalesce(inputs.previous, "") != ""'}
+        use: getEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+      - id: remove
+        when:
+          expr: >-
+            coalesce(inputs.previous, "") != "" &&
+            (!inputs.enabled || !pathEquals(inputs.platform, inputs.previous, inputs.directory)) &&
+            pathListContains(inputs.platform, coalesce(steps.path.rawValue, ""), inputs.previous)
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: remove
+          value: {expr: 'inputs.previous'}
+      - id: add
+        value: {expr: 'inputs.enabled && !pathListContains(inputs.platform, coalesce(steps.path.rawValue, ""), inputs.directory)'}
+      - id: invalid
+        when:
+          expr: >-
+            steps.add && (contains(inputs.directory, if(inputs.platform == "windows", ";", ":")) ||
+              ((steps.path.isExpanded || (!steps.path.exists && inputs.platform != "windows")) &&
+               regexExtract(inputs.directory, if(inputs.platform == "windows", "%[^%=]+%", "[$]([A-Za-z_][A-Za-z_0-9]*|[{][A-Za-z_][A-Za-z_0-9]*[}])")) != null))
+        finish:
+          result: failed
+          message: 所选目录无法作为独立的 PATH 项登记，请取消勾选或选择其他目录。
+      - id: prepare
+        when: {expr: 'steps.add && !steps.path.exists'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: setExpanded
+          value: {expr: 'if(inputs.platform == "windows", "", "${PATH}")'}
+      - id: addDirectory
+        when: {expr: 'steps.add'}
+        call: changeEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.scope'}
+          mode: prepend
+          value: {expr: 'inputs.directory'}
+
+  shareProgram:
     inputs: [home]
     steps:
-      - id: folder
-        use: createDirectory
-        params: {path: {expr: 'inputs.home.settings'}}
-      - id: save
+      - id: directory
+        use: getPathInfo
+        params: {path: {expr: 'inputs.home.dir'}}
+      - id: parent
+        use: checkPathAccess
+        params: {path: {expr: 'pathJoin(inputs.home.platform, inputs.home.dir, "..")'}, traverseFor: allUsers}
+      - id: privateParent
+        when: {expr: 'steps.parent.canTraverse == false'}
+        finish: {result: failed, message: 普通用户无法进入安装目录的上级，请选择其他目录。}
+      - id: file
+        use: getPathInfo
+        params: {path: {expr: 'inputs.home.exe'}}
+      - id: link
+        when: {expr: 'steps.file.type == "link"'}
+        use: commandExists
+        params: {command: {expr: 'inputs.home.exe'}}
+      - id: invalidLink
+        when: {expr: 'steps.file.type == "link" && !steps.link.exists'}
+        finish: {result: failed, message: 程序链接未指向可执行文件。}
+      - id: shareDirectory
+        use: grantPathAccess
+        params: {path: {expr: 'steps.directory.realPath'}, to: allUsers, access: readExecute}
+      - id: access
+        when: {expr: 'steps.file.exists'}
+        use: checkPathAccess
+        params: {path: {expr: 'inputs.home.exe'}, traverseFor: allUsers}
+      - id: invalid
+        when: {expr: 'steps.file.exists && (steps.access.type != "file" || steps.access.canTraverse == false)'}
+        finish: {result: failed, message: 普通用户无法访问 Cloudflared 程序，请检查文件及其真实路径的上级目录。}
+      - id: shareExecutable
+        when: {expr: 'steps.file.exists'}
+        use: grantPathAccess
+        params: {path: {expr: 'steps.file.realPath'}, to: allUsers, access: readExecute}
+
+  registration:
+    inputs: [home, uninstall, removePath]
+    steps:
+      - id: share
+        when: {expr: '!inputs.uninstall && inputs.home.scope == "system"'}
+        call: shareProgram
+        params: {home: {expr: 'inputs.home'}}
+      - id: oldPath
+        when:
+          expr: >-
+            !inputs.uninstall && inputs.home.previous != "" &&
+            (!inputs.home.addToPath || !pathEquals(inputs.home.platform, inputs.home.previous, inputs.home.dir))
+        use: getEnv
+        params:
+          name: PATH
+          scope: {expr: 'inputs.home.scope'}
+      - id: shared
+        when: {expr: 'steps.oldPath.exists == true && pathListContains(inputs.home.platform, steps.oldPath.rawValue, inputs.home.previous)'}
+        fields:
+          - key: remove
+            title: {expr: 'concat("从 PATH 移除旧目录 ", inputs.home.previous, "（其他工具可能共用此目录）")'}
+            type: bool
+            default: false
+      - id: path
+        call: updatePath
+        params:
+          platform: {expr: 'inputs.home.platform'}
+          scope: {expr: 'inputs.home.scope'}
+          directory: {expr: 'inputs.home.dir'}
+          previous: {expr: 'if(inputs.uninstall && inputs.removePath, inputs.home.dir, if(steps.shared.remove == true, inputs.home.previous, null))'}
+          enabled: {expr: '!inputs.uninstall && inputs.home.addToPath'}
+      - id: clear
+        when: {expr: '(inputs.uninstall || inputs.home.addToPath) && inputs.home.saved != null'}
+        use: deleteFile
+        params:
+          path: {expr: 'inputs.home.preference'}
+      - id: restore
+        rollbackFor: clear
         use: createFile
-        params: {path: {expr: 'inputs.home.preference'}, content: {expr: 'inputs.home.dir'}, overwrite: true}
+        params:
+          path: {expr: 'inputs.home.preference'}
+          content: {expr: 'inputs.home.saved'}
+      - id: restoreShared
+        rollbackFor: clear
+        when: {expr: 'inputs.home.scope == "system" && steps.restore != null'}
+        use: grantPathAccess
+        params:
+          path: {expr: 'inputs.home.preference'}
+          to: allUsers
+          access: read
+      - id: folder
+        when: {expr: '!inputs.uninstall && !inputs.home.addToPath'}
+        use: createDirectory
+        params:
+          path: {expr: 'inputs.home.settings'}
+      - id: save
+        when: {expr: '!inputs.uninstall && !inputs.home.addToPath && inputs.home.saved != inputs.home.dir'}
+        use: createFile
+        params:
+          path: {expr: 'inputs.home.preference'}
+          content: {expr: 'inputs.home.dir'}
+          overwrite: {expr: 'inputs.home.saved != null'}
+      - id: shareDirectory
+        when: {expr: 'inputs.home.scope == "system" && steps.folder != null'}
+        use: grantPathAccess
+        params:
+          path: {expr: 'inputs.home.settings'}
+          to: allUsers
+          access: read
+      - id: shareRecord
+        when: {expr: 'inputs.home.scope == "system" && steps.folder != null'}
+        use: grantPathAccess
+        params:
+          path: {expr: 'inputs.home.preference'}
+          to: allUsers
+          access: read
+      - id: undoSave
+        rollbackFor: save
+        when: {expr: 'inputs.home.saved != null'}
+        use: updateFile
+        params:
+          path: {expr: 'steps.save.path'}
+          content: {expr: 'inputs.home.saved'}
+      - id: undoNew
+        rollbackFor: save
+        when: {expr: 'inputs.home.saved == null'}
+        use: deleteFile
+        params:
+          path: {expr: 'steps.save.path'}
 
   # 发现依据是当前用户、可执行文件和同一实例配对的 --pidfile / --logfile。
   # 停止时重新核对类型、PID 和随机日志名；过期的 pidfile 不参与发现。
@@ -87,19 +433,20 @@ templates:
         value:
           unix: |
             set -eu
-            case ${1:-} in -h|--help) echo 'Usage: cloudflared-manager ACTION DIR TARGET BANNER [ARGS...]'; exit;; esac
-            action=$1; root=$2; target=$3; banner=$4; shift 4
-            exe="$root/cloudflared"; state="$root/.cloudflared-runtime"
+            case ${1:-} in -h|--help) echo 'Usage: cloudflared-manager ACTION DIR EXE TARGET BANNER [ARGS...]'; exit;; esac
+            action=$1; root=$2; exe=$3; target=$4; banner=$5; shift 5
+            state="$root/.cloudflared-runtime"
             share_url() { sed -nE "s#.*$banner.*#\\1#p" "$1" 2>/dev/null | head -n 1; }
             if [[ $action == list || $action == stop ]]; then
-              prefix="$exe tunnel --no-autoupdate --pidfile $state/"
+              args=" tunnel --no-autoupdate --pidfile $state/"
               table=$(ps -ww -U "$UID" -o pid=,args=)
               while read -r pid cmd; do
-                [[ $cmd == "$prefix"* ]] || continue
-                rest=${cmd#"$prefix"}; marker=${rest%%.pid --logfile *}; log="$state/$marker"
+                binary=${cmd%%"$args"*}
+                [[ $cmd != "$binary" && ${binary##*/} == cloudflared ]] || continue
+                rest=${cmd#"$binary$args"}; marker=${rest%%.pid --logfile *}; log="$state/$marker"
                 [[ $marker =~ ^run-[A-Za-z0-9]{8}$ && $rest == "$marker.pid --logfile $log --config "* ]] || continue
-                if [[ -d /proc/$$ ]]; then [[ /proc/$pid/exe -ef $exe ]] || continue
-                else /usr/sbin/lsof -a -p "$pid" -d txt -- "$exe" >/dev/null 2>&1 || continue; fi
+                if [[ -d /proc/$$ ]]; then [[ /proc/$pid/exe -ef $binary ]] || continue
+                else /usr/sbin/lsof -a -p "$pid" -d txt -- "$binary" >/dev/null 2>&1 || continue; fi
                 tail=${rest#"$marker.pid --logfile $log --config "}; ready=$(cat "$log.pid" 2>/dev/null || :); info=''
                 case $tail in
                   "$state/quick.yml --url "*) kind=quick; label=${tail#"$state/quick.yml --url "}; [[ $ready != "$pid" ]] || info=$(share_url "$log");;
@@ -130,9 +477,8 @@ templates:
           windows: |
             $ErrorActionPreference = 'Stop'
             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-            $Action, $Root, $Target, $Banner, $launchArgs = $request
-            if ($Action -in '-h','--help') { 'Usage: cloudflared-manager ACTION DIR TARGET BANNER [ARGS...]'; return }
-            $exe = Join-Path $Root 'cloudflared.exe'
+            $Action, $Root, $exe, $Target, $Banner, $launchArgs = $request
+            if ($Action -in '-h','--help') { 'Usage: cloudflared-manager ACTION DIR EXE TARGET BANNER [ARGS...]'; return }
             $state = Join-Path $Root '.cloudflared-runtime'
             function ShareUrl($log) {
                 $text = Get-Content -LiteralPath $log -TotalCount 100 -ErrorAction SilentlyContinue
@@ -141,8 +487,7 @@ templates:
             if ($Action -in 'list','stop') {
                 $selected = $Target -split ','
                 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-                $prefix = [regex]::Escape("$exe tunnel --no-autoupdate --pidfile $state\")
-                $pattern = '^' + $prefix + '([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.log)\.pid --logfile ' + [regex]::Escape("$state\") + '\1 --config (.+)$'
+                $pattern = [regex]::Escape(" tunnel --no-autoupdate --pidfile $state\") + '([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.log)\.pid --logfile ' + [regex]::Escape("$state\") + '\1 --config (.+)$'
                 foreach ($candidate in Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -Property ProcessId,CreationDate) {
                     if ((Invoke-CimMethod -InputObject $candidate -MethodName GetOwnerSid -ErrorAction SilentlyContinue).Sid -ne $sid) { continue }
                     $id = $candidate.ProcessId
@@ -152,8 +497,8 @@ templates:
                         if (!$live) { continue }; $null = $live.Handle
                     }
                     $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -Property CreationDate,ExecutablePath,CommandLine
-                    if ($p.CreationDate -ne $candidate.CreationDate -or $p.ExecutablePath -ne $exe -or !$p.CommandLine) { continue }
-                    if ($p.CommandLine.Replace('"','') -notmatch $pattern) { continue }
+                    if ($p.CreationDate -ne $candidate.CreationDate -or !$p.ExecutablePath -or !$p.CommandLine) { continue }
+                    if ($p.CommandLine.Replace('"','') -notmatch ('^' + [regex]::Escape($p.ExecutablePath) + $pattern)) { continue }
                     $marker = $Matches[1]; $tail = $Matches[2]; $log = Join-Path $state $marker
                     $quick = "$state\quick.yml --url "; $info = ''
                     $ready = (Get-Content -LiteralPath "$log.pid" -TotalCount 1 -ErrorAction SilentlyContinue) -eq [string]$id
@@ -189,11 +534,12 @@ templates:
           - {expr: 'if(steps.windows, null, steps.scripts.unix)'}
           - {expr: 'if(steps.windows, null, "cloudflared-manager")'}
           - {expr: 'inputs.action'}
-          - {expr: 'inputs.home.dir'}
+          - {expr: 'inputs.home.data'}
+          - {expr: 'inputs.home.exe'}
           - {expr: 'inputs.target'}
           - '[|] *(https://[a-z0-9-]+[.]trycloudflare[.]com) *[|]'
           - --config
-          - {expr: 'if(inputs.action == "quick", pathJoin(inputs.home.platform, inputs.home.state, "quick.yml"), pathJoin(inputs.home.platform, inputs.home.dir, if(inputs.action == "fixed", inputs.target, ".")))'}
+          - {expr: 'if(inputs.action == "quick", pathJoin(inputs.home.platform, inputs.home.state, "quick.yml"), pathJoin(inputs.home.platform, inputs.home.data, if(inputs.action == "fixed", inputs.target, ".")))'}
           - {expr: 'if(inputs.action == "quick", "--url", "run")'}
           - {expr: 'if(inputs.action == "quick", inputs.target, null)'}
       - id: argv
@@ -429,11 +775,14 @@ functions:
     steps:
       - id: home
         call: location
-        params: {mode: choose}
+        params: {mode: install}
       - id: saveExisting
         when: {expr: 'steps.home.installed'}
-        call: saveLocation
-        params: {home: {expr: 'steps.home'}}
+        call: registration
+        params:
+          home: {expr: 'steps.home'}
+          uninstall: false
+          removePath: false
       - id: existing
         when: {expr: 'steps.home.installed'}
         finish: {result: success, message: {expr: 'concat("程序已存在。\n安装目录：", steps.home.dir, "\n可执行文件：", steps.home.exe)'}}
@@ -457,8 +806,11 @@ functions:
         call: downloadRelease
         params: {home: {expr: 'steps.home'}, release: {expr: 'steps.release'}, proxy: {expr: 'steps.network.githubProxy'}, dir: {expr: 'steps.home.dir'}, archives: {expr: 'steps.home.state'}}
       - id: save
-        call: saveLocation
-        params: {home: {expr: 'steps.home'}}
+        call: registration
+        params:
+          home: {expr: 'steps.home'}
+          uninstall: false
+          removePath: false
       - id: done
         finish: {result: success, message: {expr: 'concat(steps.fetch.version, "\n安装目录：", steps.home.dir, "\n可执行文件：", steps.home.exe)'}}
 
@@ -466,7 +818,7 @@ functions:
     group: 安装管理
     title: 升级 Cloudflared
     steps:
-      - {id: home, call: location, params: {mode: current}}
+      - {id: home, call: location, params: {mode: managed}}
       - {id: installed, call: requireInstalled, params: {home: {expr: 'steps.home'}}}
       - {id: idle, call: requireIdle, params: {home: {expr: 'steps.home'}}}
       - id: command
@@ -488,6 +840,10 @@ functions:
         params: {home: {expr: 'steps.home'}, current: {expr: 'steps.version'}}
       - id: network
         fields:
+          - key: proceed
+            title: {expr: 'concat("用官方下载的版本替换 ", steps.home.target, "？")'}
+            type: bool
+            default: false
           - key: githubProxy
             title: GitHub 下载代理
             type: select
@@ -499,6 +855,11 @@ functions:
               - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
               - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
               - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
+      - id: cancel
+        when: {expr: '!steps.network.proceed'}
+        finish:
+          result: success
+          message: 已取消升级。
       - id: work
         use: createTempDirectory
         params: {parent: {expr: 'steps.home.dir'}}
@@ -516,9 +877,17 @@ functions:
         use: deleteDirectory
         params: {path: {expr: 'steps.work.path'}, recursive: true}
       - {id: stillIdle, call: requireIdle, params: {home: {expr: 'steps.home'}}}
+      - id: share
+        when: {expr: 'steps.home.scope == "system"'}
+        call: shareProgram
+        params: {home: {expr: 'steps.home'}}
       - id: replace
         use: updateFile
-        params: {path: {expr: 'steps.home.exe'}, content: {expr: 'steps.data.content'}}
+        params: {path: {expr: 'steps.home.target'}, content: {expr: 'steps.data.content'}}
+      - id: shareUpdate
+        when: {expr: 'steps.home.scope == "system"'}
+        use: grantPathAccess
+        params: {path: {expr: 'steps.home.target'}, to: allUsers, access: readExecute}
       - id: done
         finish: {result: success, message: {expr: 'concat("已升级：", steps.fetch.version, "\n可执行文件：", steps.home.exe)'}}
 
@@ -530,7 +899,7 @@ functions:
         call: location
         params: {mode: status}
       - id: details
-        value: {expr: 'concat("安装目录：", steps.home.dir, if(steps.home.installed, "\n可执行文件：", "\n预期文件："), steps.home.exe)'}
+        value: {expr: 'concat("配置和运行目录：", steps.home.data, if(steps.home.installed, "\n可执行文件：", "\n预期文件："), steps.home.exe)'}
       - id: missing
         when: {expr: '!steps.home.installed'}
         finish: {result: success, message: {expr: 'concat("未找到 Cloudflared 程序。\n", steps.details)'}}
@@ -556,9 +925,17 @@ functions:
       - id: home
         call: location
         params: {mode: choose}
+      - id: missingProgram
+        when: {expr: 'steps.home.addToPath && !steps.home.installed'}
+        finish:
+          result: failed
+          message: 所选目录中没有 Cloudflared，请先安装后再登记 PATH。
       - id: save
-        call: saveLocation
-        params: {home: {expr: 'steps.home'}}
+        call: registration
+        params:
+          home: {expr: 'steps.home'}
+          uninstall: false
+          removePath: false
       - id: done
         finish: {result: success, message: {expr: 'concat("当前安装目录：", steps.home.dir)'}}
 
@@ -568,16 +945,20 @@ functions:
     steps:
       - id: home
         call: location
-        params: {mode: current}
+        params: {mode: managed}
       - id: missing
-        when: {expr: '!steps.home.installed'}
+        when: {expr: '!steps.home.installed && steps.home.saved == null'}
         finish: {result: success, message: {expr: 'concat("当前目录没有可卸载的程序：", steps.home.dir)'}}
       - id: confirm
         fields:
           - key: remove
-            title: {expr: 'concat("删除程序 ", steps.home.exe, "？域名配置和凭据将保留。")'}
+            title: {expr: 'concat("删除程序 ", steps.home.exe, " 和已有的安装目录记录？域名配置和凭据将保留。")'}
             type: bool
             value: false
+          - key: removePath
+            title: {expr: 'concat("从对应范围的 PATH 移除显式目录 ", steps.home.dir, "（其他程序可能共用此目录）")'}
+            type: bool
+            default: {expr: 'steps.home.dedicated'}
       - id: cancel
         when: {expr: 'steps.confirm.remove != true'}
         finish: {result: success, message: 已取消卸载。}
@@ -587,11 +968,17 @@ functions:
       - id: busy
         when: {expr: 'listLength(steps.active.rows) > 0'}
         finish: {result: failed, message: 请先停止当前目录的隧道，再卸载程序。}
+      - id: unregister
+        call: registration
+        params:
+          home: {expr: 'steps.home'}
+          uninstall: true
+          removePath: {expr: 'steps.confirm.removePath'}
       - id: remove
         use: deleteFile
         params: {path: {expr: 'steps.home.exe'}}
       - id: done
-        finish: {result: success, message: {expr: 'concat("已卸载程序，配置和凭据保存在 ", steps.home.dir)'}}
+        finish: {result: success, message: {expr: 'concat("已卸载程序，配置和凭据保存在 ", steps.home.data)'}}
 
   - id: quick
     group: 临时访问
@@ -663,12 +1050,12 @@ functions:
         finish: {result: failed, message: 请选择 cloudflared tunnel create 生成的隧道凭据 JSON。}
       - id: directory
         use: createDirectory
-        params: {path: {expr: 'steps.home.dir'}}
+        params: {path: {expr: 'steps.home.data'}}
       - id: secretName
         value: {expr: 'concat(steps.uuid, ".json")'}
       - id: secret
         use: getPathInfo
-        params: {path: {expr: 'pathJoin(steps.home.platform, steps.home.dir, steps.secretName)'}}
+        params: {path: {expr: 'pathJoin(steps.home.platform, steps.home.data, steps.secretName)'}}
       - id: existing
         when: {expr: 'steps.secret.exists'}
         use: readFile
@@ -683,7 +1070,7 @@ functions:
       - id: config
         use: createFile
         params:
-          path: {expr: 'pathJoin(steps.home.platform, steps.home.dir, concat(steps.hostname, ".yml"))'}
+          path: {expr: 'pathJoin(steps.home.platform, steps.home.data, concat(steps.hostname, ".yml"))'}
           content:
             expr: >-
               concat("tunnel: ", toJson(steps.uuid), "\ncredentials-file: ", toJson(steps.secretName),
@@ -702,14 +1089,19 @@ functions:
       - id: installed
         call: requireInstalled
         params: {home: {expr: 'steps.home'}}
+      - id: directory
+        use: getPathInfo
+        params:
+          path: {expr: 'steps.home.data'}
       - id: files
+        when: {expr: 'steps.directory.type == "directory"'}
         use: listDirectory
-        params: {path: {expr: 'steps.home.dir'}}
+        params: {path: {expr: 'steps.home.data'}}
       - id: configs
-        value: {expr: 'filter(steps.files.entries, f, f.type == "file" && regexExtract(toLower(f.name), "[.]ya?ml$") != null)'}
+        value: {expr: 'filter(toArray(steps.files.entries), f, f.type == "file" && regexExtract(toLower(f.name), "[.]ya?ml$") != null)'}
       - id: empty
         when: {expr: 'listLength(steps.configs) == 0'}
-        finish: {result: failed, message: 请先导入固定域名隧道，或将已有的隧道 YAML 放入当前安装目录。}
+        finish: {result: failed, message: 请先导入固定域名隧道，或将已有的隧道 YAML 放入当前配置目录。}
       - id: form
         fields:
           - key: config
