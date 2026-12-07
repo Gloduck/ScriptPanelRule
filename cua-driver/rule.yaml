@@ -12,20 +12,10 @@ platforms: [windows, macos, linux]
 
 templates:
   record:
-    inputs: [system, scope]
+    inputs: [system]
     steps:
-      - id: programData
-        when: {expr: 'inputs.scope == "system" && inputs.system.platform == "windows"'}
-        use: getEnv
-        params:
-          scope: run
-          name: ProgramData
       - id: directory
-        value:
-          expr: >-
-            if(inputs.scope == "user", pathJoin(inputs.system.platform, inputs.system.userHome, ".cua-driver"),
-              if(inputs.system.platform == "windows", pathJoin("windows", steps.programData.value, "cua-driver"),
-                if(inputs.system.platform == "macos", "/Library/Application Support/cua-driver", "/etc/cua-driver")))
+        value: {expr: 'pathJoin(inputs.system.platform, inputs.system.userHome, ".cua-driver")'}
       - id: file
         use: getPathInfo
         params:
@@ -49,29 +39,26 @@ templates:
         use: getSystemInfo
       - id: scope
         value: {expr: 'if(steps.sys.isAdmin, "system", "user")'}
-      - id: record
-        call: record
-        params: {system: {expr: 'steps.sys'}, scope: {expr: 'steps.scope'}}
       - id: found
-        when: {expr: 'inputs.action == "run" || steps.record.selected == ""'}
+        when: {expr: 'inputs.action == "run"'}
         call: findCommand
-        params: {name: cua-driver, platform: {expr: 'steps.sys.platform'}, scope: {expr: 'steps.scope'}, includeRun: {expr: 'inputs.action == "run"'}, probeSavedPath: {expr: 'steps.record.selected == ""'}}
-      - id: sharedLookup
-        value: {expr: 'inputs.action == "run" && !steps.sys.isAdmin && steps.found.path == null && steps.record.selected == ""'}
+        params: {name: cua-driver, platform: {expr: 'steps.sys.platform'}, scope: user, includeRun: true}
       - id: systemCommand
-        when: {expr: 'steps.sharedLookup'}
+        when: {expr: 'inputs.action == "run" && steps.found.path == null'}
         call: findCommand
-        params: {name: cua-driver, platform: {expr: 'steps.sys.platform'}, scope: system, includeRun: false, probeSavedPath: true}
-      - id: systemRecord
-        when: {expr: 'steps.sharedLookup && steps.systemCommand.path == null'}
+        params: {name: cua-driver, platform: {expr: 'steps.sys.platform'}, scope: system, includeRun: true}
+      - id: record
+        when: {expr: 'inputs.action != "run" || (steps.found.path == null && steps.systemCommand.path == null)'}
         call: record
-        params: {system: {expr: 'steps.sys'}, scope: system}
-      - id: root
-        value: {expr: 'coalesce(steps.systemRecord.selected, steps.record.selected)'}
+        params: {system: {expr: 'steps.sys'}}
+      - id: local
+        when: {expr: 'inputs.action != "run" && steps.record.selected == ""'}
+        call: findCommand
+        params: {name: cua-driver, platform: {expr: 'steps.sys.platform'}, scope: {expr: 'steps.scope'}, includeRun: false}
       - id: installed
-        when: {expr: 'steps.root != "" && steps.found.path == null && steps.systemCommand.path == null'}
+        when: {expr: 'coalesce(steps.record.selected, "") != ""'}
         use: commandExists
-        params: {command: {expr: 'pathJoin(steps.sys.platform, steps.root, "bin", executableName(steps.sys.platform, "cua-driver"))'}}
+        params: {command: {expr: 'pathJoin(steps.sys.platform, steps.record.selected, "bin", executableName(steps.sys.platform, "cua-driver"))'}}
     outputs:
       system: {expr: 'steps.sys'}
       platform: {expr: 'steps.sys.platform'}
@@ -79,8 +66,8 @@ templates:
       scope: {expr: 'steps.scope'}
       settings: {expr: 'steps.record.directory'}
       preference: {expr: 'steps.record.path'}
-      saved: {expr: 'steps.record.selected'}
-      exe: {expr: 'coalesce(steps.found.path, coalesce(steps.systemCommand.path, steps.installed.path))'}
+      saved: {expr: 'coalesce(steps.record.selected, "")'}
+      exe: {expr: 'coalesce(steps.found.path, coalesce(steps.systemCommand.path, coalesce(steps.local.path, steps.installed.path)))'}
       fromPath: {expr: 'steps.found.path != null || steps.systemCommand.path != null'}
 
   requireDriver:
@@ -131,7 +118,7 @@ templates:
       text: {expr: 'steps.text'}
 
   findCommand:
-    inputs: [name, platform, scope, includeRun, probeSavedPath]
+    inputs: [name, platform, scope, includeRun]
     steps:
       - id: current
         when: {expr: 'inputs.includeRun'}
@@ -139,13 +126,22 @@ templates:
         params:
           command: {expr: 'inputs.name'}
       - id: saved
-        when: {expr: 'steps.current.exists != true && inputs.probeSavedPath'}
+        when: {expr: 'steps.current.exists != true'}
         use: getEnv
         params:
           scope: {expr: 'inputs.scope'}
           name: PATH
+      - id: separator
+        value: {expr: 'if(inputs.platform == "windows", ";", ":")'}
+      - id: searchPath  # 维护时只查本范围登记的固定目录，跳过继承项。
+        when: {expr: 'steps.saved.exists == true'}
+        value:
+          expr: >-
+            if(inputs.includeRun, steps.saved.value,
+              join(filter(split(steps.saved.value, steps.separator), dir,
+                pathListContains(inputs.platform, steps.saved.rawValue, dir)), steps.separator))
       - id: original
-        when: {expr: 'coalesce(steps.saved.value, "") != ""'}
+        when: {expr: 'coalesce(steps.searchPath, "") != ""'}
         use: getEnv
         params:
           scope: run
@@ -157,7 +153,7 @@ templates:
           scope: run
           name: PATH
           mode: set
-          value: {expr: 'steps.saved.value'}
+          value: {expr: 'steps.searchPath'}
       - id: persisted
         when: {expr: 'steps.original != null'}
         use: commandExists
@@ -172,11 +168,7 @@ templates:
           mode: set
           value: {expr: 'steps.original.value'}
     outputs:
-      path:
-        expr: >-
-          coalesce(steps.current.path, if(steps.persisted.path != null && (inputs.includeRun ||
-            pathListContains(inputs.platform, coalesce(steps.saved.rawValue, ""), pathJoin(inputs.platform, steps.persisted.path, ".."))),
-            steps.persisted.path, null))
+      path: {expr: 'coalesce(steps.current.path, steps.persisted.path)'}
 
   updatePath:
     inputs: [platform, scope, directory, previous, enabled]
@@ -324,16 +316,12 @@ templates:
         value: {expr: 'inputs.action != "install"'}
       - id: otherScope
         value: {expr: 'if(steps.driver.scope == "system", "user", "system")'}
-      - id: otherRecord
-        when: {expr: 'steps.maintenance'}
-        call: record
-        params: {system: {expr: 'steps.driver.system'}, scope: {expr: 'steps.otherScope'}}
       - id: otherPath
         when: {expr: 'steps.maintenance'}
         use: getEnv
         params: {name: PATH, scope: {expr: 'steps.otherScope'}}
       - id: otherInstall
-        when: {expr: 'steps.maintenance && (pathEquals(steps.driver.platform, steps.otherRecord.selected, steps.root) || pathListContains(steps.driver.platform, coalesce(steps.otherPath.rawValue, ""), steps.bin))'}
+        when: {expr: 'steps.otherPath.exists == true && pathListContains(steps.driver.platform, steps.otherPath.value, steps.bin)'}
         finish: {result: failed, message: 另一权限范围仍在使用此目录，请在对应范围中管理安装。}
       - id: machineRemove
         value: {expr: 'inputs.action == "uninstall" && steps.driver.scope == "system"'}
@@ -393,19 +381,6 @@ templates:
         when: {expr: 'steps.driver.saved != ""'}
         use: createFile
         params: {path: {expr: 'steps.driver.preference'}, content: {expr: 'steps.driver.saved'}, overwrite: true}
-      - id: restoreSavedAccess
-        rollbackFor: save
-        when: {expr: 'steps.driver.scope == "system" && steps.restoreSaved != null'}
-        use: grantPathAccess
-        params: {path: {expr: 'steps.driver.preference'}, to: allUsers, access: read}
-      - id: recordAccess
-        when: {expr: 'steps.driver.scope == "system" && steps.save != null'}
-        use: grantPathAccess
-        params: {path: {expr: 'steps.driver.preference'}, to: allUsers, access: read}
-      - id: recordDirectoryAccess
-        when: {expr: 'steps.driver.scope == "system" && steps.save != null'}
-        use: grantPathAccess
-        params: {path: {expr: 'steps.driver.settings'}, to: allUsers, access: read}
       - id: scriptNeeded
         value: {expr: 'inputs.action != "uninstall" || steps.entry.realPath != null || (steps.driver.platform != "macos" && steps.package.realPath != null)'}
       - id: installer
@@ -439,11 +414,6 @@ templates:
         rollbackFor: clear
         use: createFile
         params: {path: {expr: 'steps.driver.preference'}, content: {expr: 'steps.driver.saved'}, overwrite: true}
-      - id: restoreClearedAccess
-        rollbackFor: clear
-        when: {expr: 'steps.driver.scope == "system" && steps.restoreCleared != null'}
-        use: grantPathAccess
-        params: {path: {expr: 'steps.driver.preference'}, to: allUsers, access: read}
       # 官方 Unix 卸载器只移除默认目录里的命令链接，自选目录的失效链接在此清理。
       - id: removeLink
         when: {expr: 'inputs.action == "uninstall" && !steps.win && steps.after.type == "link" && steps.after.realPath == null'}
