@@ -814,12 +814,18 @@ functions:
       - id: release
         call: release
         params: {home: {expr: 'steps.home'}, current: {expr: 'steps.version'}}
-      - id: network
+      - id: confirm
+        title: 确认升级
         fields:
           - key: proceed
             title: {expr: 'concat("用官方下载的版本替换 ", steps.home.target, "？")'}
             type: bool
             default: false
+      - id: cancel
+        when: {expr: '!steps.confirm.proceed'}
+        finish: {result: success, message: 已取消升级。}
+      - id: network
+        fields:
           - key: githubProxy
             title: GitHub 下载代理
             type: select
@@ -831,11 +837,6 @@ functions:
               - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
               - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
               - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
-      - id: cancel
-        when: {expr: '!steps.network.proceed'}
-        finish:
-          result: success
-          message: 已取消升级。
       - id: work
         use: createTempDirectory
         params: {parent: {expr: 'steps.home.dir'}}
@@ -926,18 +927,26 @@ functions:
         when: {expr: '!steps.home.installed && steps.home.saved == null'}
         finish: {result: success, message: {expr: 'concat("当前目录没有可卸载的程序：", steps.home.dir)'}}
       - id: confirm
+        title: 确认卸载
         fields:
           - key: remove
             title: {expr: 'concat("删除程序 ", steps.home.exe, " 和已有的安装目录记录？域名配置和凭据将保留。")'}
             type: bool
             value: false
-          - key: removePath
-            title: {expr: 'concat("从对应范围的 PATH 移除显式目录 ", steps.home.dir, "（其他程序可能共用此目录）")'}
-            type: bool
-            default: {expr: 'steps.home.dedicated'}
       - id: cancel
         when: {expr: 'steps.confirm.remove != true'}
         finish: {result: success, message: 已取消卸载。}
+      - id: path
+        use: getEnv
+        params: {scope: {expr: 'steps.home.scope'}, name: PATH}
+      - id: cleanup
+        when: {expr: 'pathListContains(steps.home.platform, coalesce(steps.path.rawValue, ""), steps.home.dir)'}
+        title: 清理 PATH
+        fields:
+          - key: removePath
+            title: {expr: 'concat("从", if(steps.home.scope == "system", "系统", "当前用户"), " PATH 移除 ", steps.home.dir, "？其他程序可能共用此目录。")'}
+            type: bool
+            default: {expr: 'steps.home.dedicated'}
       - id: active
         call: instances
         params: {home: {expr: 'steps.home'}, kind: all}
@@ -949,7 +958,7 @@ functions:
         params:
           home: {expr: 'steps.home'}
           uninstall: true
-          removePath: {expr: 'steps.confirm.removePath'}
+          removePath: {expr: 'steps.cleanup.removePath == true'}
       - id: remove
         use: deleteFile
         params: {path: {expr: 'steps.home.exe'}}
