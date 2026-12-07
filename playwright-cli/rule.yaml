@@ -122,7 +122,41 @@ templates:
     outputs:
       node: {expr: 'steps.state.node'}
       packageDir: {expr: 'steps.state.packageDir'}
+      version: {expr: 'steps.state.version'}
       cli: {expr: 'pathJoin(steps.state.platform, steps.state.packageDir, "playwright-cli.js")'}
+
+  attachedBrowsers:
+    inputs: [tools]
+    steps:
+      - id: list
+        use: runCommand
+        params: {command: {expr: 'inputs.tools.node'}, args: [{expr: 'inputs.tools.cli'}, list, "--all", "--json"]}
+      - id: failedList
+        when: {expr: 'steps.list.exitCode != 0 || typeOf(parseJson(steps.list.stdout).browsers) != "array"'}
+        finish: {result: failed, message: 无法读取会话列表，请检查 Playwright CLI 版本。}
+      - id: options
+        use: runCommand
+        params:
+          command: {expr: 'inputs.tools.node'}
+          args:
+            - -e
+            - |
+              const {isAbsolute} = require('node:path');
+              const choices = JSON.parse(process.argv[1]).browsers
+                .filter(b => b.attached === true && b.status === 'open')
+                .map(({name, workspace}) => {
+                  const dir = isAbsolute(workspace) ? workspace : '全局 ' + workspace + '（使用未初始化 Playwright 工作区的目录）';
+                  return {name, workspace, dir, label: name + ' · ' + dir, key: JSON.stringify([name, workspace])};
+                });
+              console.log(JSON.stringify(choices));
+            - {expr: 'steps.list.stdout'}
+      - id: entries
+        value: {expr: 'parseJson(steps.options.stdout)'}
+      - id: empty
+        when: {expr: 'listLength(steps.entries) == 0'}
+        finish: {result: success, message: 当前没有已连接的外部浏览器会话。}
+    outputs:
+      entries: {expr: 'steps.entries'}
 
   skillTargets:
     inputs: [remove]
@@ -451,6 +485,161 @@ functions:
                 "\n\nPlaywright 管理的浏览器\n", if(steps.state.cli == null, "当前 PATH 中找不到 playwright-cli。",
                   if(steps.cached.exitCode != 0, if(steps.noCache == true, "未发现", concat("查询失败。", steps.cached.stderr, steps.cached.stdout)),
                     if(trim(steps.cached.stdout) == "", "未发现", trim(steps.cached.stdout)))))
+
+  - id: connectBrowser
+    title: 连接到现有浏览器
+    group: 浏览器管理
+    steps:
+      - {id: tools, call: browserCli}
+      - id: profiles
+        use: runCommand
+        params:
+          command: {expr: 'steps.tools.node'}
+          args:
+            - -e
+            - |
+              const fs = require('node:fs'), path = require('node:path');
+              const { execFileSync } = require('node:child_process');
+              const [cli, version] = process.argv.slice(1);
+              try {
+                const parts = /^(\d+)\.(\d+)\.(\d+)(?:\+.*)?$/.exec(version);
+                if (!parts || (+parts[1] === 0 && (+parts[2] < 1 || (+parts[2] === 1 && +parts[3] < 25))))
+                  throw Error('选择配置文件需要 Playwright CLI 0.1.25 或更高正式版本，请先升级。');
+                const { channelSessions } = JSON.parse(execFileSync(process.execPath, [cli, 'list', '--all', '--json'], { encoding: 'utf8' }));
+                const profiles = [];
+                const extension = 'mmlmfjhmonkocbjadbfplnigmagldckm';
+                function hasBridge(profileDir) {
+                  if (fs.existsSync(path.join(profileDir, 'Extensions', extension))) return true;
+                  return ['Preferences', 'Secure Preferences'].some(file => {
+                    try { return !!JSON.parse(fs.readFileSync(path.join(profileDir, file), 'utf8')).extensions?.settings?.[extension]; }
+                    catch { return false; }
+                  });
+                }
+                for (const {channel, userDataDir} of channelSessions) {
+                  if (!/^(chrome|msedge)(-(beta|dev|canary))?$/.test(channel)) continue;
+                  let cache = {};
+                  try { cache = JSON.parse(fs.readFileSync(path.join(userDataDir, 'Local State'), 'utf8')).profile?.info_cache ?? {}; }
+                  catch (e) { if (e.code !== 'ENOENT') throw Error('无法读取浏览器配置：' + userDataDir); }
+                  const entries = fs.readdirSync(userDataDir, {withFileTypes: true});
+                  for (const entry of entries) {
+                    const dir = entry.name;
+                    if (!entry.isDirectory() || !(Object.hasOwn(cache, dir) || /^(Default|Profile \d+)$/.test(dir))) continue;
+                    const browser = channel.replace(/^chrome/, 'Chrome').replace(/^msedge/, 'Edge');
+                    const name = cache[dir]?.name || dir;
+                    const label = browser + ' · ' + name + (name === dir ? '' : '（' + dir + '）') +
+                      (hasBridge(path.join(userDataDir, dir)) ? '' : ' · 未检测到扩展');
+                    profiles.push({name, label, key: JSON.stringify([channel, dir]), channel, dir});
+                  }
+                }
+                console.log(JSON.stringify(profiles));
+              } catch (error) { console.error(error.message); process.exitCode = 1; }
+            - {expr: 'steps.tools.cli'}
+            - {expr: 'steps.tools.version'}
+      - id: failedList
+        when: {expr: 'steps.profiles.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'trim(steps.profiles.stderr)'}}
+      - id: choices
+        value: {expr: 'parseJson(steps.profiles.stdout)'}
+      - id: empty
+        when: {expr: 'listLength(steps.choices) == 0'}
+        finish: {result: failed, message: 未找到 Chrome 或 Edge 配置文件。请先打开浏览器并安装 Playwright Extension。}
+      - id: pick
+        fields:
+          - key: profile
+            title: 选择已启用 Playwright Extension 的浏览器配置文件
+            type: select
+            required: true
+            options: {from: {expr: 'steps.choices'}, labelKey: label, valueKey: key}
+          - {key: cwd, title: AI 后续操作使用的工作目录, type: file, mode: directory, required: true}
+          - {key: session, title: 会话名（字母、数字、短横线或下划线）, type: input, required: true, value: browser}
+      - id: invalid
+        when: {expr: 'regexExtract(steps.pick.session, "^[A-Za-z0-9][A-Za-z0-9_-]*$") != steps.pick.session'}
+        finish: {result: failed, message: 会话名须以字母或数字开头，只能包含字母、数字、短横线或下划线。}
+      - id: profile
+        value: {expr: 'first(steps.choices, p, p.key == steps.pick.profile)'}
+      - id: list
+        use: runCommand
+        params: {command: {expr: 'steps.tools.node'}, args: [{expr: 'steps.tools.cli'}, list, "--json"], cwd: {expr: 'steps.pick.cwd'}}
+      - id: failedCheck
+        when: {expr: 'steps.list.exitCode != 0 || typeOf(parseJson(steps.list.stdout).browsers) != "array"'}
+        finish: {result: failed, message: 无法核对工作目录中的浏览器会话。}
+      - id: taken
+        when: {expr: 'any(parseJson(steps.list.stdout).browsers, b, equalsIgnoreCase(b.name, steps.pick.session))'}
+        finish: {result: failed, message: 此工作目录已有同名会话，请换一个会话名。}
+      - id: profileEnv
+        use: setEnv
+        params: {name: PLAYWRIGHT_MCP_PROFILE_DIR_NAME, scope: run, mode: set, value: {expr: 'steps.profile.dir'}}
+      - id: attach
+        title: 请在所选浏览器配置文件中确认扩展连接
+        use: runCommand
+        params:
+          command: {expr: 'steps.tools.node'}
+          cwd: {expr: 'steps.pick.cwd'}
+          args: [{expr: 'steps.tools.cli'}, {expr: 'concat("-s=", steps.pick.session)'}, attach, {expr: 'concat("--extension=", steps.profile.channel)'}, "--json"]
+      - id: failed
+        when: {expr: 'steps.attach.exitCode != 0 || parseJson(steps.attach.stdout).session != steps.pick.session'}
+        finish: {result: failed, message: 连接失败。请确认所选配置文件已启用 Playwright Extension，并在浏览器中允许本次连接。}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已连接配置文件：", steps.profile.name, "\n工作目录：", steps.pick.cwd, "\n会话：", steps.pick.session, "\n在此目录执行：playwright-cli -s=", steps.pick.session, " tab-list")'}}
+
+  - id: connectionStatus
+    title: 查看连接状态
+    group: 浏览器管理
+    steps:
+      - {id: tools, call: browserCli}
+      - {id: attached, call: attachedBrowsers, params: {tools: {expr: 'steps.tools'}}}
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat("Playwright CLI 登记的外部会话\n", join(map(steps.attached.entries, b, concat("会话：", b.name, "\n工作目录：",
+                b.dir, "\n验证：playwright-cli -s=", b.name, " tab-list")), "\n\n"))
+
+  - id: disconnectBrowser
+    title: 断开连接
+    group: 浏览器管理
+    steps:
+      - {id: tools, call: browserCli}
+      - id: globalCwd
+        use: createTempDirectory
+      - {id: attached, call: attachedBrowsers, params: {tools: {expr: 'steps.tools'}}}
+      - id: pick
+        fields:
+          - key: sessions
+            title: 选择要断开的会话
+            type: multiSelect
+            required: true
+            options: {from: {expr: 'steps.attached.entries'}, labelKey: label, valueKey: key}
+      - id: disconnect
+        use: runCommand
+        params:
+          command: {expr: 'steps.tools.node'}
+          args:
+            - -e
+            - |
+              const {execFileSync} = require('node:child_process'), path = require('node:path');
+              const [cli, globalCwd, selected] = process.argv.slice(1);
+              for (const key of JSON.parse(selected)) {
+                const [name, workspace] = JSON.parse(key);
+                try {
+                  const cwd = path.isAbsolute(workspace) ? workspace : globalCwd;
+                  const run = args => JSON.parse(execFileSync(process.execPath, [cli, ...args, '--json'], {cwd, encoding: 'utf8'}));
+                  const current = run(['list']).browsers.find(b => b.name === name && b.workspace === workspace);
+                  if (!current?.attached || current.status !== 'open') throw Error('会话已变更');
+                  const result = run(['-s=' + name, 'detach']);
+                  if (result.status !== 'detached') throw Error('会话已断开');
+                  console.log('已断开：' + name + ' · ' + workspace);
+                } catch (error) { console.error(name + '：' + error.message); process.exitCode = 1; }
+              }
+            - {expr: 'steps.tools.cli'}
+            - {expr: 'steps.globalCwd.path'}
+            - {expr: 'toJson(steps.pick.sessions)'}
+      - id: failed
+        when: {expr: 'steps.disconnect.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat(steps.disconnect.stdout, steps.disconnect.stderr)'}}
+      - id: done
+        finish: {result: success, message: {expr: 'trim(steps.disconnect.stdout)'}}
 
   - id: installBrowser
     title: 安装 Playwright 浏览器
