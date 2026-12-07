@@ -647,7 +647,7 @@ functions:
         params:
           name: NODE_HOME
           scope: {expr: 'steps.other'}
-      - id: otherPath  # 检查另一范围显式写入的命令目录
+      - id: otherPath  # 检查另一范围展开后的 PATH
         use: getEnv
         params:
           name: PATH
@@ -656,7 +656,7 @@ functions:
         when:
           expr: >-
             pathEquals(steps.system.platform, steps.otherHome.value, steps.pick.root) ||
-            (steps.otherPath.exists && pathListContains(steps.system.platform, steps.otherPath.rawValue, steps.paths.bin))
+            (steps.otherPath.exists && pathListContains(steps.system.platform, steps.otherPath.value, steps.paths.bin))
         finish:
           result: failed
           message: 另一范围的环境变量仍指向这个 Node.js，请先调整对应配置。
