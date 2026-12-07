@@ -94,7 +94,7 @@ templates:
           value: {expr: 'if(steps.literalReference, pathJoin(inputs.platform, inputs.home, "bin"), steps.reference)'}
 
   removeJavaPath:
-    inputs: [scope, platform, home]
+    inputs: [scope, platform, home, matchesJavaHome]
     steps:
       - id: path
         use: getEnv
@@ -113,7 +113,7 @@ templates:
           mode: remove
           value: {expr: 'steps.items.fixed'}
       - id: removeReference
-        when: {expr: 'steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.items.reference)'}
+        when: {expr: 'inputs.matchesJavaHome && steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.items.reference)'}
         call: changeEnv
         params:
           name: PATH
@@ -121,7 +121,7 @@ templates:
           mode: remove
           value: {expr: 'steps.items.reference'}
       - id: removeAlternate  # 也清理 Unix 无大括号或 Windows 使用正斜杠的显式项
-        when: {expr: 'steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.items.alternate)'}
+        when: {expr: 'inputs.matchesJavaHome && steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.items.alternate)'}
         call: changeEnv
         params:
           name: PATH
@@ -258,13 +258,13 @@ templates:
         value:
           java: {expr: 'pathEquals(inputs.platform, steps.javaHome.value, inputs.home)'}
           graal: {expr: 'pathEquals(inputs.platform, steps.graalHome.value, inputs.home)'}
-      - id: removeBin  # JAVA_HOME 匹配时移除其 PATH 引用
-        when: {expr: 'steps.matches.java'}
+      - id: removeBin  # 清除所选 JDK 的固定 bin 项，JAVA_HOME 指向它时也清除对应引用
         call: removeJavaPath
         params:
           scope: {expr: 'inputs.scope'}
           platform: {expr: 'inputs.platform'}
           home: {expr: 'inputs.home'}
+          matchesJavaHome: {expr: 'steps.matches.java'}
       - id: clearJavaHome  # 仅清除指向目标 JDK 的 JAVA_HOME
         when: {expr: 'steps.matches.java'}
         call: changeEnv
@@ -645,11 +645,15 @@ functions:
         params:
           scope: {expr: 'steps.otherScope'}
           name: GRAALVM_HOME
+      - id: otherPath  # 检查另一范围展开后的 PATH
+        use: getEnv
+        params: {scope: {expr: 'steps.otherScope'}, name: PATH}
       - id: otherHomes
         value: [{expr: 'steps.otherJavaHome.value'}, {expr: 'steps.otherGraalHome.value'}]
       - id: inUse  # macOS 也检查引用整个安装目录的设置
         when:
           expr: >-
+            (steps.otherPath.exists && pathListContains(steps.system.platform, steps.otherPath.value, pathJoin(steps.system.platform, steps.home, "bin"))) ||
             any(steps.otherHomes, home,
               pathEquals(steps.system.platform, home, steps.home) ||
               (steps.system.platform == "macos" && pathEquals("macos", home, steps.pick.root)))
