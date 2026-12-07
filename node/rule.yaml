@@ -302,7 +302,7 @@ functions:
         finish:
           result: failed
           message: 无法获取 Node.js 官方版本列表。
-      - id: pick  # 选择版本和安装父目录
+      - id: pick  # 选择版本和空安装目录
         fields:
           - key: version
             title: Node.js 版本
@@ -311,7 +311,7 @@ functions:
             options:
               from: {expr: 'map(parseJson(steps.index.body), release, release.version)'}
           - key: root
-            title: 安装父目录（每个版本使用独立子目录）
+            title: 安装目录（请选择空目录）
             type: file
             mode: directory
             required: true
@@ -335,16 +335,28 @@ functions:
             default: false
       - id: forAll  # 判断是否需要给所有用户使用
         value: {expr: 'steps.scope == "system" && steps.envForm.writeEnv == true'}
-      - id: access  # 检查安装父目录的创建和通行权限
+      - id: contents
+        use: listDirectory
+        params: {path: {expr: 'steps.pick.root'}}
+      - id: notEmpty
+        when: {expr: 'listLength(steps.contents.entries) != 0'}
+        finish: {result: failed, message: 所选目录非空，请选择空目录。}
+      - id: access
         use: checkPathAccess
         params:
           path: {expr: 'steps.pick.root'}
           traverseFor: {expr: 'if(steps.forAll, "allUsers", "currentUser")'}
-      - id: cannotInstall  # 下载前拦截明确的目录权限问题
-        when: {expr: 'steps.access.canCreateDirectory != true || (steps.forAll && steps.access.canTraverse == false)'}
+      - id: cannotInstall
+        when:
+          expr: >-
+            steps.access.canCreateFile != true || steps.access.canCreateDirectory != true ||
+            (steps.forAll && steps.access.canTraverse == false)
         finish:
           result: failed
-          message: {expr: 'if(steps.access.canCreateDirectory != true, "无法在所选位置创建 Node.js 子目录。", "普通用户无法进入所选安装位置，请选择共享目录。")'}
+          message:
+            expr: >-
+              if(steps.forAll && steps.access.canTraverse == false,
+                "普通用户无法进入所选安装目录，请选择共享目录。", "无法在所选安装目录中写入文件或创建目录。")
       - id: arm  # 区分 Linux 32 位 ARM 的指令集
         when: {expr: 'steps.system.platform == "linux" && steps.system.architecture == "arm"'}
         use: runCommand
@@ -372,7 +384,7 @@ functions:
           extension: {expr: 'if(steps.system.platform == "windows", ".zip", ".tar.gz")'}
       - id: releaseUrl  # 定位所选版本的官方下载目录
         value: {expr: 'concat("https://nodejs.org/dist/", steps.pick.version, "/")'}
-      - id: directory  # 使用版本和平台命名独立安装目录
+      - id: directory  # 官方归档的版本和平台名称
         value:
           expr: >-
             concat("node-", steps.pick.version, "-", steps.target.os,
@@ -399,67 +411,51 @@ functions:
         finish:
           result: failed
           message: {expr: 'concat("该版本未提供本机可用的官方归档：", steps.filename)'}
-      - id: work  # 在目标文件系统上创建临时目录
-        use: createTempDirectory
-        params:
-          parent: {expr: 'steps.pick.root'}
-      - id: undoWork  # 回滚时清理下载和解压文件
-        rollbackFor: work
-        use: deleteDirectory
-        params:
-          path: {expr: 'steps.work.path'}
-          recursive: true
       - id: archive  # 下载归档并校验 SHA-256
         use: downloadFile
         params:
           url: {expr: 'concat(steps.releaseUrl, steps.filename)'}
-          destination: {expr: 'steps.work.path'}
           sha256: {expr: 'regexExtract(steps.checksumLine, "^[[:xdigit:]]{64}")'}
+      - id: removeDownload
+        rollbackFor: archive
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.archive.tempDirectory'}
+          recursive: true
       - id: unpack  # 解压并去掉归档的顶层目录
         use: extractArchive
         params:
           path: {expr: 'steps.archive.path'}
-          destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "node")'}
+          emptyDestination: {expr: 'steps.pick.root'}
           stripRoot: true
       - id: verify  # 验证归档内的 Node.js 和 npm 能运行
         call: verifyNode
         params:
           platform: {expr: 'steps.system.platform'}
-          home: {expr: 'steps.unpack.path'}
-      - id: installed  # 移入独立目录，同名目录会保留
-        use: moveDirectory
-        params:
-          source: {expr: 'steps.unpack.path'}
-          destination: {expr: 'pathJoin(steps.system.platform, steps.pick.root, steps.directory)'}
-      - id: undoInstall  # 回滚时删除本次安装的版本
-        rollbackFor: installed
-        use: deleteDirectory
-        params:
-          path: {expr: 'steps.installed.path'}
-          recursive: true
-      - id: grant  # 系统级启用时授予普通用户读取和执行权限
-        when: {expr: 'steps.forAll'}
-        use: grantPathAccess
-        params:
-          path: {expr: 'steps.installed.path'}
-          to: allUsers
-          access: readExecute
-          recursive: true
+          home: {expr: 'steps.pick.root'}
       - id: onlyInstall  # 仅安装时显示版本目录并结束
         when: {expr: 'steps.envForm.writeEnv != true'}
         finish:
           result: success
-          message: {expr: 'concat("已安装到 ", steps.installed.path, if(steps.envAccess.readable && steps.envAccess.writable, "", "。权限不足，已跳过环境变量设置。"))'}
+          message: {expr: 'concat("已安装到 ", steps.pick.root, if(steps.envAccess.readable && steps.envAccess.writable, "", "。权限不足，已跳过环境变量设置。"))'}
       - id: activate  # 将环境变量切换到新安装的版本
         call: switchNode
         params:
           scope: {expr: 'steps.scope'}
           platform: {expr: 'steps.system.platform'}
-          home: {expr: 'steps.installed.path'}
+          home: {expr: 'steps.pick.root'}
+      - id: grant  # 系统环境验证通过后，共享安装目录及其内容。
+        when: {expr: 'steps.forAll'}
+        use: grantPathAccess
+        params:
+          path: {expr: 'steps.pick.root'}
+          to: allUsers
+          access: readExecute
+          recursive: true
       - id: done  # 报告已安装并启用的版本目录
         finish:
           result: success
-          message: {expr: 'concat("已安装并启用 ", steps.installed.path)'}
+          message: {expr: 'concat("已安装并启用 ", steps.pick.root)'}
 
   - id: current
     group: 安装管理
@@ -603,15 +599,9 @@ functions:
             type: file
             mode: directory
             required: true
-      - id: name  # 只接受独立版本目录，防止误删共享前缀
-        value: {expr: 'fileName(steps.system.platform, steps.pick.root)'}
-      - id: invalidDirectory  # 拒绝安装父目录及系统公共目录
-        when:
-          expr: >-
-            regexExtract(steps.name, "^node(-v[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?-(linux|darwin|win)-[0-9a-z]+(-musl)?|[0-9]+)$") != steps.name
-        finish:
-          result: failed
-          message: 请选择官方版本目录（如 node-v24.14.0-linux-x64）或独立的 node25 这类目录。
+      - id: license  # 独立发行包在根目录附带许可证。
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "LICENSE")'}}
       - id: paths  # 定位版本目录内部的程序和 npm 包
         call: nodePaths
         params:
@@ -626,10 +616,10 @@ functions:
         params:
           command: {expr: 'steps.paths.npm'}
       - id: notNode  # 正常发行目录才允许删除
-        when: {expr: '!steps.node.exists || !steps.npm.exists'}
+        when: {expr: '!steps.node.exists || !steps.npm.exists || steps.license.type != "file"'}
         finish:
           result: failed
-          message: 所选目录缺少 Node.js 或 npm 启动器。
+          message: 请选择含 Node.js、npm 及发行许可证的安装目录。
       - id: manifest  # 读取包信息，无需运行待删除的程序
         use: readFile
         params:

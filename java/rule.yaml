@@ -328,7 +328,7 @@ functions:
         finish:
           result: failed
           message: 当前平台和架构没有可用的发行包
-      - id: build  # 选择构建和安装父目录
+      - id: build  # 选择构建和空安装目录
         fields:
           - key: id
             title: 选择版本及构建
@@ -339,27 +339,34 @@ functions:
               labelKey: filename
               valueKey: id
           - key: root
-            title: 安装父目录（每个构建使用独立子目录）
+            title: 安装目录（请选择空目录）
             type: file
             mode: directory
             required: true
       - id: writeSystemEnv  # 判断是否要写系统级环境变量
         value: {expr: 'steps.scope == "system" && steps.envForm.writeEnv == true'}
-      - id: installAccess  # 检查能否进入父目录及创建子目录
+      - id: contents
+        use: listDirectory
+        params: {path: {expr: 'steps.build.root'}}
+      - id: notEmpty
+        when: {expr: 'listLength(steps.contents.entries) != 0'}
+        finish: {result: failed, message: 所选目录非空，请选择空目录。}
+      - id: installAccess
         use: checkPathAccess
         params:
           path: {expr: 'steps.build.root'}
           traverseFor: {expr: 'if(steps.writeSystemEnv, "allUsers", "currentUser")'}
-      - id: accessDenied  # 无法创建 JDK 目录就停止安装
-        when: {expr: 'steps.installAccess.canCreateDirectory != true'}
+      - id: accessDenied
+        when:
+          expr: >-
+            steps.installAccess.canCreateFile != true || steps.installAccess.canCreateDirectory != true ||
+            (steps.writeSystemEnv && steps.installAccess.canTraverse == false)
         finish:
           result: failed
-          message: 无法在所选目录下创建 JDK 子目录，请选择有写入权限的目录。
-      - id: sharedPathDenied  # 普通用户无法进入安装父目录时停止
-        when: {expr: 'steps.writeSystemEnv && steps.installAccess.canTraverse == false'}
-        finish:
-          result: failed
-          message: 普通用户无法进入所选目录或其父目录，请选择可共享的安装目录。
+          message:
+            expr: >-
+              if(steps.writeSystemEnv && steps.installAccess.canTraverse == false,
+                "普通用户无法进入所选安装目录，请选择共享目录。", "无法在所选安装目录中写入文件或创建目录。")
       - id: details  # 查询所选构建的下载信息
         use: httpRequest
         params:
@@ -400,16 +407,6 @@ functions:
       - id: noChecksum
         when: {expr: 'steps.useProxy && steps.digest == null && coalesce(steps.package.checksum_uri, "") == ""'}
         finish: {result: failed, message: 所选 JDK 缺少 SHA-256 校验信息，请改用直连。}
-      - id: work  # 在安装父目录下创建临时目录
-        use: createTempDirectory
-        params:
-          parent: {expr: 'steps.build.root'}
-      - id: removeWork  # 回滚时删除临时目录
-        rollbackFor: work
-        use: deleteDirectory
-        params:
-          path: {expr: 'steps.work.path'}
-          recursive: true
       - id: archive  # 下载并校验 JDK 压缩包
         use: downloadFile
         params:
@@ -419,51 +416,33 @@ functions:
                 steps.package.direct_download_uri)
           sha256: {expr: 'steps.digest'}
           sha256Url: {expr: 'if(steps.digest == null, steps.package.checksum_uri, null)'}
-          destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "downloads")'}
+      - id: removeDownload
+        rollbackFor: archive
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.archive.tempDirectory'}
+          recursive: true
       - id: unpack  # 解压 JDK 并去掉外层目录
         use: extractArchive
         params:
           path: {expr: 'steps.archive.path'}
-          destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "jdk")'}
+          emptyDestination: {expr: 'steps.build.root'}
           stripRoot: true
-      - id: relativeHome  # 确定包内主目录，macOS 用 Contents/Home
-        value: {expr: 'if(steps.system.platform == "macos", "Contents/Home", ".")'}
+      - id: home
+        value: {expr: 'if(steps.system.platform == "macos", pathJoin("macos", steps.build.root, "Contents", "Home"), steps.build.root)'}
       - id: verify  # 确认解压后的 java 和 javac 能运行
         call: verifyRunnableJdk
         params:
           platform: {expr: 'steps.system.platform'}
-          home: {expr: 'pathJoin(steps.system.platform, steps.unpack.path, steps.relativeHome)'}
-      - id: directoryName  # 用去掉后缀的包名作为安装目录名
-        value: {expr: 'fileName(steps.system.platform, steps.package.filename, ".zip", ".tar", ".tar.gz", ".tgz")'}
-      - id: installed  # 把解压后的 JDK 移入安装位置
-        use: moveDirectory
-        params:
-          source: {expr: 'steps.unpack.path'}
-          destination: {expr: 'pathJoin(steps.system.platform, steps.build.root, steps.directoryName)'}
-      - id: undoInstall  # 回滚时删除本次安装的 JDK
-        rollbackFor: installed
-        use: deleteDirectory
-        params:
-          path: {expr: 'steps.installed.path'}
-          recursive: true
-      - id: grantAccess  # 让所有用户可读取并运行新装的 JDK
-        when: {expr: 'steps.writeSystemEnv'}
-        use: grantPathAccess
-        params:
-          path: {expr: 'steps.installed.path'}
-          to: allUsers
-          access: readExecute
-          recursive: true
+          home: {expr: 'steps.home'}
       - id: installedOnly  # 仅安装时显示安装位置并结束
         when: {expr: 'steps.envForm.writeEnv != true'}
         finish:
           result: success
           message:
             expr: >-
-              concat("已安装到 ", steps.installed.path,
+              concat("已安装到 ", steps.build.root,
                 if(steps.envAccess.readable && steps.envAccess.writable, "", "。权限不足，已跳过环境变量设置。"))
-      - id: home  # 拼出安装后的 JDK 主目录
-        value: {expr: 'pathJoin(steps.system.platform, steps.installed.path, steps.relativeHome)'}
       - id: previousHome  # 读取本范围原有的 JAVA_HOME
         use: getEnv
         params:
@@ -483,6 +462,14 @@ functions:
           platform: {expr: 'steps.system.platform'}
           home: {expr: 'steps.home'}
           isGraal: {expr: 'steps.form.distribution == "graalvm_community"'}
+      - id: grant  # 系统环境验证通过后，共享安装目录及其内容。
+        when: {expr: 'steps.writeSystemEnv'}
+        use: grantPathAccess
+        params:
+          path: {expr: 'steps.build.root'}
+          to: allUsers
+          access: readExecute
+          recursive: true
       - id: done  # 显示已配置的 JDK 路径
         finish:
           result: success
@@ -614,6 +601,12 @@ functions:
             required: true
       - id: home  # 确定所选安装目录内的 JDK 主目录
         value: {expr: 'if(steps.system.platform == "macos", pathJoin("macos", steps.pick.root, "Contents", "Home"), steps.pick.root)'}
+      - id: release  # JDK 发行信息位于主目录。
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.system.platform, steps.home, "release")'}}
+      - id: invalidJdk
+        when: {expr: 'steps.release.type != "file"'}
+        finish: {result: failed, message: 所选目录缺少 JDK 发行文件。}
       - id: jdk  # 检查目标是否包含 java 和 javac
         call: checkJdkDirectory
         params:

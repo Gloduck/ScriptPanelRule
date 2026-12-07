@@ -120,7 +120,7 @@ functions:
             options:
               from: {expr: 'steps.releases.versions'}
           - key: root
-            title: 安装父目录（每个版本使用独立子目录）
+            title: 安装目录（请选择空目录）
             type: file
             mode: directory
             required: true
@@ -138,17 +138,28 @@ functions:
             default: false
       - id: forAll
         value: {expr: 'steps.system.isAdmin && steps.envForm.writeEnv == true'}
+      - id: contents
+        use: listDirectory
+        params: {path: {expr: 'steps.pick.root'}}
+      - id: notEmpty
+        when: {expr: 'listLength(steps.contents.entries) != 0'}
+        finish: {result: failed, message: 所选目录非空，请选择空目录。}
       - id: access
         use: checkPathAccess
         params:
           path: {expr: 'steps.pick.root'}
           traverseFor: {expr: 'if(steps.forAll, "allUsers", "currentUser")'}
       - id: denied
-        when: {expr: 'steps.access.canCreateDirectory != true || (steps.forAll && steps.access.canTraverse == false)'}
+        when:
+          expr: >-
+            steps.access.canCreateFile != true || steps.access.canCreateDirectory != true ||
+            (steps.forAll && steps.access.canTraverse == false)
         finish:
           result: failed
-          message: {expr: 'if(steps.access.canCreateDirectory != true, "无法在所选位置创建 Maven 子目录。", "普通用户无法进入所选位置，请选择共享安装目录。")'}
-
+          message:
+            expr: >-
+              if(steps.forAll && steps.access.canTraverse == false,
+                "普通用户无法进入所选安装目录，请选择共享目录。", "无法在所选安装目录中写入文件或创建目录。")
       - id: directory
         value: {expr: 'concat("apache-maven-", steps.pick.version)'}
       - id: filename
@@ -177,28 +188,26 @@ functions:
       - id: missingChecksum
         when: {expr: 'steps.expected == null'}
         finish: {result: failed, message: 无法获取所选 Maven 安装包的官方 SHA-512 校验值。}
-      - id: work
-        use: createTempDirectory
-        params: {parent: {expr: 'steps.pick.root'}}
-      - id: undoWork
-        rollbackFor: work
-        use: deleteDirectory
-        params: {path: {expr: 'steps.work.path'}, recursive: true}
       - id: archive
         use: downloadFile
         params:
           url: {expr: 'steps.releaseUrl'}
           name: {expr: 'steps.filename'}
-          destination: {expr: 'steps.work.path'}
           sha512: {expr: 'steps.expected'}
+      - id: removeDownload
+        rollbackFor: archive
+        use: deleteDirectory
+        params:
+          path: {expr: 'steps.archive.tempDirectory'}
+          recursive: true
       - id: unpack
         use: extractArchive
         params:
           path: {expr: 'steps.archive.path'}
-          destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "maven")'}
+          emptyDestination: {expr: 'steps.pick.root'}
           stripRoot: true
       - id: bin
-        value: {expr: 'pathJoin(steps.system.platform, steps.unpack.path, "bin")'}
+        value: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "bin")'}
       - id: launcher
         value: {expr: 'if(steps.system.platform == "windows", "mvn.cmd", "mvn")'}
       - id: verify  # 用包内启动器确认当前 Java 能运行所选 Maven。
@@ -210,27 +219,14 @@ functions:
       - id: wrongVersion
         when: {expr: 'steps.verify.exitCode != 0 || regexExtract(steps.verify.stdout, "Apache Maven ([0-9A-Za-z.-]+)", 1) != steps.pick.version'}
         finish: {result: failed, message: {expr: 'concat("所选 Maven 未通过 mvn -v 验证，请检查 Java 版本。", steps.verify.stderr, steps.verify.stdout)'}}
-      - id: installed
-        use: moveDirectory
-        params:
-          source: {expr: 'steps.unpack.path'}
-          destination: {expr: 'pathJoin(steps.system.platform, steps.pick.root, steps.directory)'}
-      - id: undoInstall
-        rollbackFor: installed
-        use: deleteDirectory
-        params: {path: {expr: 'steps.installed.path'}, recursive: true}
       - id: onlyInstall
         when: {expr: 'steps.envForm.writeEnv != true'}
         finish:
           result: success
-          message: {expr: 'concat("已安装 Maven：", steps.installed.path, if(steps.envAccess.readable && steps.envAccess.writable, "", "。权限不足，已跳过环境变量设置。"))'}
-      - id: share
-        when: {expr: 'steps.forAll'}
-        use: grantPathAccess
-        params: {path: {expr: 'steps.installed.path'}, to: allUsers, access: readExecute, recursive: true}
+          message: {expr: 'concat("已安装 Maven：", steps.pick.root, if(steps.envAccess.readable && steps.envAccess.writable, "", "。权限不足，已跳过环境变量设置。"))'}
       - id: home
         call: changeEnv
-        params: {scope: {expr: 'steps.scope'}, name: MAVEN_HOME, mode: set, value: {expr: 'steps.installed.path'}}
+        params: {scope: {expr: 'steps.scope'}, name: MAVEN_HOME, mode: set, value: {expr: 'steps.pick.root'}}
       - id: path
         use: getEnv
         params: {scope: {expr: 'steps.scope'}, name: PATH}
@@ -251,15 +247,23 @@ functions:
           value:
             expr: >-
               pathJoin(steps.system.platform, if(!steps.path.exists || steps.path.isExpanded,
-                if(steps.system.platform == "windows", "%MAVEN_HOME%", "${MAVEN_HOME}"), steps.installed.path), "bin")
+                if(steps.system.platform == "windows", "%MAVEN_HOME%", "${MAVEN_HOME}"), steps.pick.root), "bin")
       - id: active
         use: commandExists
         params: {command: mvn}
       - id: wrongPath
-        when: {expr: '!pathEquals(steps.system.platform, steps.active.path, pathJoin(steps.system.platform, steps.installed.path, "bin", steps.launcher))'}
+        when: {expr: '!pathEquals(steps.system.platform, steps.active.path, pathJoin(steps.system.platform, steps.pick.root, "bin", steps.launcher))'}
         finish: {result: failed, message: 当前 PATH 中的 Maven 未指向所选版本。}
+      - id: grant  # 系统环境验证通过后，共享安装目录及其内容。
+        when: {expr: 'steps.forAll'}
+        use: grantPathAccess
+        params:
+          path: {expr: 'steps.pick.root'}
+          to: allUsers
+          access: readExecute
+          recursive: true
       - id: done
-        finish: {result: success, message: {expr: 'concat("已安装 Maven 并设置 MAVEN_HOME 和 PATH：", steps.installed.path)'}}
+        finish: {result: success, message: {expr: 'concat("已安装 Maven 并设置 MAVEN_HOME 和 PATH：", steps.pick.root)'}}
 
   - id: current
     group: 安装管理
@@ -294,17 +298,10 @@ functions:
       - id: pick
         fields:
           - key: root
-            title: 要完整删除的 Maven 版本目录（apache-maven-版本号，含目录内的配置）
+            title: 要完整删除的 Maven 版本目录（含目录内的配置）
             type: file
             mode: directory
             required: true
-      - id: name
-        value: {expr: 'fileName(steps.system.platform, steps.pick.root)'}
-      - id: version
-        value: {expr: 'regexExtract(steps.name, "[0-9]+[.][0-9]+[.][0-9]+$")'}
-      - id: invalidRoot
-        when: {expr: 'steps.version == null || !pathEquals(steps.system.platform, steps.name, concat("apache-maven-", steps.version))'}
-        finish: {result: failed, message: 请选择单个 apache-maven-版本号 目录。}
       - id: paths
         value:
           bin: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "bin")'}
@@ -313,15 +310,22 @@ functions:
       - id: launcher
         use: commandExists
         params: {command: {expr: 'pathJoin(steps.system.platform, steps.paths.bin, if(steps.system.platform == "windows", "mvn.cmd", "mvn"))'}}
+      - id: notice
+        use: getPathInfo
+        params: {path: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "NOTICE")'}}
       - id: missingLauncher
-        when: {expr: '!steps.launcher.exists'}
-        finish: {result: failed, message: 所选目录缺少 Maven 启动器。}
+        when: {expr: '!steps.launcher.exists || steps.notice.type != "file"'}
+        finish: {result: failed, message: 请选择含 Maven 启动器及发行 NOTICE 的安装目录。}
       - id: lib  # 用核心 JAR 核对目录版本，卸载时无需启动 Java。
         use: listDirectory
         params: {path: {expr: 'pathJoin(steps.system.platform, steps.pick.root, "lib")'}}
+      - id: cores
+        value: {expr: 'filter(steps.lib.entries, jar, jar.type == "file" && regexExtract(jar.name, "^maven-core-[0-9]+[.][0-9]+[.][0-9]+[.]jar$") != null)'}
+      - id: version
+        value: {expr: 'if(listLength(steps.cores) == 1, regexExtract(first(steps.cores).name, "^maven-core-(.+)[.]jar$", 1), null)'}
       - id: missingCore
-        when: {expr: '!any(steps.lib.entries, jar, jar.type == "file" && jar.name == concat("maven-core-", steps.version, ".jar"))'}
-        finish: {result: failed, message: 所选目录缺少与版本号匹配的 Maven 核心 JAR。}
+        when: {expr: 'steps.version == null'}
+        finish: {result: failed, message: 所选目录中需要有唯一的 Maven 版本核心 JAR。}
       - id: access
         use: checkPathAccess
         params: {path: {expr: 'steps.pick.root'}, recursive: true}
@@ -368,7 +372,7 @@ functions:
         params: {path: {expr: 'steps.work.path'}}
       - id: retire  # 先移入同一文件系统的临时目录，配置清理成功后由运行时删除。
         use: moveDirectory
-        params: {source: {expr: 'steps.pick.root'}, destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, steps.name)'}}
+        params: {source: {expr: 'steps.pick.root'}, destination: {expr: 'pathJoin(steps.system.platform, steps.work.path, "maven")'}}
       - id: restore
         rollbackFor: retire
         use: moveDirectory
