@@ -369,12 +369,12 @@ templates:
       names: {expr: 'steps.namesFound'}
 
   fetch:
-    inputs: [home, stage, upgrade]
+    inputs: [home, stage]
     steps:
       - id: network
         fields:
           - key: githubProxy
-            title: {expr: 'if(inputs.upgrade, "GitHub 二进制下载代理（升级将替换程序及 skill-data、skills/agent-browser 目录）", "GitHub 二进制下载代理")'}
+            title: GitHub 二进制下载代理
             type: select
             required: true
             default: direct
@@ -827,6 +827,14 @@ templates:
       - id: conflict
         when: {expr: '!steps.home.managed && steps.home.hasFile'}
         finish: {result: failed, message: {expr: 'concat("目录中已有同名程序：", steps.home.exe, "。请选择其他目录。")'}}
+      - id: confirm
+        when: {expr: 'inputs.action == "upgrade"'}
+        title: 确认升级
+        fields:
+          - {key: proceed, title: {expr: 'concat("替换 ", steps.home.exe, " 和安装目录下的 skill-data、skills/agent-browser？")'}, type: bool, value: false}
+      - id: cancel
+        when: {expr: 'inputs.action == "upgrade" && steps.confirm.proceed != true'}
+        finish: {result: success, message: 已取消升级。}
       - id: stage
         use: createTempDirectory
         params: {parent: {expr: 'steps.home.dir'}}
@@ -839,7 +847,7 @@ templates:
           recursive: true
       - id: fetch
         call: fetch
-        params: {home: {expr: 'steps.home'}, stage: {expr: 'steps.stage.path'}, upgrade: {expr: 'inputs.action == "upgrade"'}}
+        params: {home: {expr: 'steps.home'}, stage: {expr: 'steps.stage.path'}}
       - id: begin
         call: begin
         params: {home: {expr: 'steps.home'}}
@@ -1113,11 +1121,6 @@ functions:
       - id: inUse
         when: {expr: 'steps.otherPath.exists && pathListContains(steps.home.platform, steps.otherPath.value, steps.home.dir)'}
         finish: {result: failed, message: {expr: 'if(steps.other == "system", "系统配置仍指向此安装，请先切走再卸载。", "当前账号的用户配置仍指向此安装，请先切走再卸载。")'}}
-      - id: entries
-        when: {expr: 'steps.home.managed'}
-        use: listDirectory
-        params:
-          path: {expr: 'steps.home.dir'}
       - id: confirm
         title: 确认卸载
         fields:
@@ -1129,19 +1132,32 @@ functions:
                   concat("仅清理 ", steps.home.dir, " 的安装登记？此目录中的程序和文件将保留。"))
             type: bool
             value: false
-          - key: removePath
-            title: {expr: 'concat("从对应范围的 PATH 移除显式目录 ", steps.home.dir, "（其他程序可能共用此目录）")'}
-            type: bool
-            default: {expr: 'steps.home.managed && all(steps.entries.entries, f, f.name == steps.home.name || f.name == ".agent-browser-files" || f.name == "skills" || f.name == "skill-data")'}
       - id: cancel
         when: {expr: 'steps.confirm.remove != true'}
         finish: {result: success, message: 已取消卸载。}
+      - id: path
+        use: getEnv
+        params: {scope: {expr: 'steps.home.scope'}, name: PATH}
+      - id: listed
+        value: {expr: 'pathListContains(steps.home.platform, coalesce(steps.path.rawValue, ""), steps.home.dir)'}
+      - id: entries
+        when: {expr: 'steps.listed && steps.home.managed'}
+        use: listDirectory
+        params: {path: {expr: 'steps.home.dir'}}
+      - id: cleanup
+        when: {expr: 'steps.listed'}
+        title: 清理 PATH
+        fields:
+          - key: removePath
+            title: {expr: 'concat("从", if(steps.home.scope == "system", "系统", "当前用户"), " PATH 移除 ", steps.home.dir, "？其他程序可能共用此目录。")'}
+            type: bool
+            default: {expr: 'steps.home.managed && all(steps.entries.entries, f, f.name == steps.home.name || f.name == ".agent-browser-files" || f.name == "skills" || f.name == "skill-data")'}
       - id: begin
         call: begin
         params: {home: {expr: 'steps.home'}}
       - id: register
         call: registration
-        params: {home: {expr: 'steps.home'}, uninstall: true, removePath: {expr: 'steps.confirm.removePath'}}
+        params: {home: {expr: 'steps.home'}, uninstall: true, removePath: {expr: 'steps.cleanup.removePath == true'}}
       - id: releaseSelection
         when: {expr: '!steps.home.managed'}
         use: deleteFile
