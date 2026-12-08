@@ -550,16 +550,19 @@ functions:
             type: select
             required: true
             options: {from: {expr: 'steps.choices'}, labelKey: label, valueKey: key}
-          - {key: cwd, title: AI 后续操作使用的工作目录, type: file, mode: directory, required: true}
+          - {key: cwd, title: 项目目录（可选）, type: file, mode: directory}
           - {key: session, title: 会话名（字母、数字、短横线或下划线）, type: input, required: true, value: browser}
       - id: invalid
         when: {expr: 'regexExtract(steps.pick.session, "^[A-Za-z0-9][A-Za-z0-9_-]*$") != steps.pick.session'}
         finish: {result: failed, message: 会话名须以字母或数字开头，只能包含字母、数字、短横线或下划线。}
       - id: profile
         value: {expr: 'first(steps.choices, p, p.key == steps.pick.profile)'}
+      - id: cwd
+        use: getPathInfo
+        params: {path: {expr: 'coalesce(steps.pick.cwd, ".")'}}
       - id: list
         use: runCommand
-        params: {command: {expr: 'steps.tools.node'}, args: [{expr: 'steps.tools.cli'}, list, "--json"], cwd: {expr: 'steps.pick.cwd'}}
+        params: {command: {expr: 'steps.tools.node'}, args: [{expr: 'steps.tools.cli'}, list, "--json"], cwd: {expr: 'steps.cwd.absolutePath'}}
       - id: failedCheck
         when: {expr: 'steps.list.exitCode != 0 || typeOf(parseJson(steps.list.stdout).browsers) != "array"'}
         finish: {result: failed, message: 无法核对工作目录中的浏览器会话。}
@@ -574,13 +577,13 @@ functions:
         use: runCommand
         params:
           command: {expr: 'steps.tools.node'}
-          cwd: {expr: 'steps.pick.cwd'}
+          cwd: {expr: 'steps.cwd.absolutePath'}
           args: [{expr: 'steps.tools.cli'}, {expr: 'concat("-s=", steps.pick.session)'}, attach, {expr: 'concat("--extension=", steps.profile.channel)'}, "--json"]
       - id: failed
         when: {expr: 'steps.attach.exitCode != 0 || parseJson(steps.attach.stdout).session != steps.pick.session'}
         finish: {result: failed, message: 连接失败。请确认所选配置文件已启用 Playwright Extension，并在浏览器中允许本次连接。}
       - id: done
-        finish: {result: success, message: {expr: 'concat("已连接配置文件：", steps.profile.name, "\n工作目录：", steps.pick.cwd, "\n会话：", steps.pick.session, "\n在此目录执行：playwright-cli -s=", steps.pick.session, " tab-list")'}}
+        finish: {result: success, message: {expr: 'concat("已连接配置文件：", steps.profile.name, "\n工作目录：", steps.cwd.absolutePath, "\n会话：", steps.pick.session, "\n在此目录执行：playwright-cli -s=", steps.pick.session, " tab-list")'}}
 
   - id: connectionStatus
     title: 查看连接状态
