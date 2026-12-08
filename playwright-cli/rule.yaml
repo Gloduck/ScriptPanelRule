@@ -559,12 +559,31 @@ functions:
         finish: {result: failed, message: 会话名须以字母或数字开头，只能包含字母、数字、短横线或下划线。}
       - id: profile
         value: {expr: 'first(steps.choices, p, p.key == steps.pick.profile)'}
+      - id: temp
+        when: {expr: 'steps.pick.cwd == null'}
+        use: runCommand
+        params:
+          command: {expr: 'steps.tools.node'}
+          args:
+            - -e
+            - |
+              const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+              const uid = process.getuid?.();
+              const dir = path.join(os.tmpdir(), uid == null ? 'playwright-cli' : 'playwright-cli-' + uid);
+              fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+              if (uid != null) {
+                const stat = fs.lstatSync(dir);
+                if (!stat.isDirectory() || stat.uid !== uid) throw Error('临时目录不属于当前用户或不是目录：' + dir);
+              }
+              console.log(dir);
+      - id: tempFailed
+        when: {expr: 'steps.temp != null && steps.temp.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("无法准备浏览器会话临时目录。", steps.temp.stderr)'}}
       - id: cwd
-        use: getPathInfo
-        params: {path: {expr: 'coalesce(steps.pick.cwd, ".")'}}
+        value: {expr: 'coalesce(steps.pick.cwd, trim(steps.temp.stdout))'}
       - id: list
         use: runCommand
-        params: {command: {expr: 'steps.tools.node'}, args: [{expr: 'steps.tools.cli'}, list, "--json"], cwd: {expr: 'steps.cwd.absolutePath'}}
+        params: {command: {expr: 'steps.tools.node'}, args: [{expr: 'steps.tools.cli'}, list, "--json"], cwd: {expr: 'steps.cwd'}}
       - id: failedCheck
         when: {expr: 'steps.list.exitCode != 0 || typeOf(parseJson(steps.list.stdout).browsers) != "array"'}
         finish: {result: failed, message: 无法核对工作目录中的浏览器会话。}
@@ -579,13 +598,13 @@ functions:
         use: runCommand
         params:
           command: {expr: 'steps.tools.node'}
-          cwd: {expr: 'steps.cwd.absolutePath'}
+          cwd: {expr: 'steps.cwd'}
           args: [{expr: 'steps.tools.cli'}, {expr: 'concat("-s=", steps.pick.session)'}, attach, {expr: 'concat("--extension=", steps.profile.channel)'}, "--json"]
       - id: failed
         when: {expr: 'steps.attach.exitCode != 0 || parseJson(steps.attach.stdout).session != steps.pick.session'}
         finish: {result: failed, message: 连接失败。请确认所选配置文件已启用 Playwright Extension，并在浏览器中允许本次连接。}
       - id: done
-        finish: {result: success, message: {expr: 'concat("已连接配置文件：", steps.profile.name, "\n会话：", steps.pick.session, "\nplaywright-cli -s=", steps.pick.session, " tab-list")'}}
+        finish: {result: success, message: {expr: 'concat("已连接配置文件：", steps.profile.name, "\n会话：", steps.pick.session, if(steps.pick.cwd == null, concat("\n临时目录：", steps.cwd), ""), "\nplaywright-cli -s=", steps.pick.session, " tab-list")'}}
 
   - id: connectionStatus
     title: 查看连接状态
