@@ -903,30 +903,12 @@ functions:
         call: serviceState
         params:
           exe: {expr: 'steps.driver.exe'}
-      - id: config
-        use: runCommand
-        params:
-          command: {expr: 'steps.driver.exe'}
-          args: [mcp-config]
-      - id: failed
-        when: {expr: 'steps.config.exitCode != 0'}
-        finish:
-          result: failed
-          message: {expr: 'concat("读取 MCP 配置失败。\n", steps.config.stderr)'}
-      - id: entry
-        value: {expr: 'parseJson(steps.config.stdout).mcpServers["cua-driver"]'}
-      - id: invalid
-        when: {expr: 'typeOf(steps.entry.args) != "array" || first(steps.entry.args) != "mcp"'}
-        finish:
-          result: failed
-          message: 当前版本未返回 stdio MCP 启动参数。
-      # 官方命令可能指向某个版本，使用稳定入口后升级仍能沿用这份配置。
       - id: mcpConfig
         value:
           mcpServers:
             cua-driver:
               command: {expr: 'steps.driver.exe'}
-              args: {expr: 'steps.entry.args'}
+              args: [mcp]
       - id: done
         finish:
           result: success
@@ -934,13 +916,15 @@ functions:
             expr: >-
               concat(steps.ready.version, "\n可执行文件：", steps.driver.exe,
                 "\n独立服务：", if(steps.daemon.running, "运行中", "已停止"),
-                "\n请在本机以同一登录用户使用同一图形桌面。\n\nstdio MCP 配置\n", toJson(steps.mcpConfig),
-                "\n\n列出工具\n", steps.ready.command, " list-tools",
-                "\n\n查看 list_apps 的参数\n", steps.ready.command, " describe list_apps",
-                "\n\n独立服务启动后验证\n", steps.ready.command, " call list_apps",
+                "\n\n终端命令（CLI）\n如服务已停止，先在面板点击「启动本机服务」。在同一账号的图形桌面打开",
+                if(steps.driver.platform == "windows", "PowerShell", "终端"), "。\n\n列出工具\n", steps.ready.command, " list-tools",
+                "\n\n查看 list_apps 参数\n", steps.ready.command, " describe list_apps",
+                "\n\n列出应用\n", steps.ready.command, " call list_apps",
+                "\n终端的 PATH 中有 cua-driver 时，可简写为 cua-driver call list_apps。",
                 if(steps.driver.platform == "macos",
-                  concat("\n\nmacOS 桌面权限（辅助功能和屏幕录制）\n", steps.ready.command, " permissions grant"),
-                  "\n\nstdio MCP 使用独立进程，无需预先启动本机服务。"))
+                  concat("\n\nmacOS 桌面权限（辅助功能和屏幕录制）\n", steps.ready.command, " permissions grant"), ""),
+                "\n\nstdio MCP 配置\n", toJson(steps.mcpConfig),
+                if(steps.driver.platform == "macos", "", "\nstdio MCP 使用独立进程，无需预先启动本机服务。"))
 
   - id: stopService
     title: 停止本机服务
