@@ -656,13 +656,23 @@ templates:
         call: scriptState
         params:
           directory: {expr: 'steps.directory'}
+      - id: contents
+        when: {expr: 'inputs.action == "init" && !steps.script.exists'}
+        use: listDirectory
+        params: {path: {expr: 'steps.directory'}}
+      - id: installInEmptyDirectory
+        when: {expr: 'steps.contents != null && listLength(steps.contents.entries) == 0'}
+        use: createFile
+        params:
+          path: {expr: 'steps.script.path'}
+          content: {expr: 'steps.script.content'}
       - id: missing
-        when: {expr: '!steps.script.exists'}
+        when: {expr: '!steps.script.exists && steps.installInEmptyDirectory == null'}
         finish:
           result: failed
-          message: {expr: 'concat("未找到 ", steps.script.path, "。请先在该目录安装脚本。")'}
+          message: {expr: 'if(inputs.action == "init", "目录非空且缺少项目脚本。请选择空目录，或仅含当前版本脚本的目录。", concat("未找到 ", steps.script.path, "。请先在该目录安装脚本。"))'}
       - id: outdated
-        when: {expr: '!steps.script.current'}
+        when: {expr: 'steps.script.exists && !steps.script.current'}
         finish:
           result: failed
           message: {expr: 'concat(steps.script.path, " 与内置脚本不一致。请使用「安装或更新脚本」更新后再执行。")'}
