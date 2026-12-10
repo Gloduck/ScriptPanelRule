@@ -650,10 +650,12 @@ templates:
   run:
     inputs: [action, form]
     steps:
+      - id: directory
+        value: {expr: 'coalesce(inputs.form.directory, pathJoin("windows", inputs.form.project, ".."))'}
       - id: script
         call: scriptState
         params:
-          directory: {expr: 'inputs.form.directory'}
+          directory: {expr: 'steps.directory'}
       - id: missing
         when: {expr: '!steps.script.exists'}
         finish:
@@ -672,7 +674,7 @@ templates:
             title:
               expr: >-
                 concat("确认", if(inputs.action == "remove", concat("移除包 ", inputs.form.package, " 及项目中的对应引用"), "清理已登记的构建产物"),
-                  "？项目：", coalesce(inputs.form.project, concat("从 ", inputs.form.directory, " 自动查找")))
+                  "？项目：", inputs.form.project)
             value: false
       - id: cancelled
         when: {expr: 'steps.confirm != null && steps.confirm.proceed != true'}
@@ -686,8 +688,6 @@ templates:
           - {expr: 'inputs.form.name'}
           - {expr: 'if(inputs.form.type != null, "--type", null)'}
           - {expr: 'inputs.form.type'}
-          - {expr: 'if(inputs.form.path != null, "--path", null)'}
-          - {expr: 'inputs.form.path'}
           - {expr: 'if(coalesce(inputs.form.depDir, "") != "", "--dep-dir", null)'}
           - {expr: 'inputs.form.depDir'}
           - {expr: 'if(inputs.form.project != null, "--project", null)'}
@@ -703,7 +703,7 @@ templates:
         use: runCommand
         params:
           command: {expr: 'steps.script.path'}
-          cwd: {expr: 'inputs.form.directory'}
+          cwd: {expr: 'steps.directory'}
           args: {expr: 'filter(steps.args, a, a != null && a != "")'}
       - id: output
         value: {expr: 'trim(concat(steps.execute.stdout, "\n", steps.execute.stderr))'}
@@ -724,7 +724,7 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: directory, title: 项目目录, type: file, mode: directory, required: true}
       - id: script
         call: scriptState
         params:
@@ -763,10 +763,9 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: directory, title: 项目目录, type: file, mode: directory, required: true}
           - {key: name, title: 项目名称, type: input, required: true}
           - {key: type, title: 项目模板, type: select, value: console, options: [{label: 控制台应用, value: console}, {label: 类库, value: library}, {label: Windows 窗体应用, value: winforms}, {label: WPF 应用, value: wpf}]}
-          - {key: path, title: 项目目录（留空使用脚本所在目录，须为空或仅有脚本）, type: file, mode: directory}
           - {key: depDir, title: 依赖 DLL 的相对子目录（留空放在程序集旁）, type: input}
       - id: run
         call: run
@@ -778,8 +777,7 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
-          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: project, title: 项目文件, type: file, extensions: [.csproj], required: true}
           - {key: configuration, title: 构建模式, type: select, value: Release, options: [{label: Release, value: Release}, {label: Debug, value: Debug}]}
       - id: run
         call: run
@@ -792,8 +790,7 @@ functions:
       - id: form
         title: 运行 tests 下配套测试项目的 RunTests 目标
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
-          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: project, title: 项目文件, type: file, extensions: [.csproj], required: true}
           - {key: configuration, title: 构建模式, type: select, value: Release, options: [{label: Release, value: Release}, {label: Debug, value: Debug}]}
       - id: run
         call: run
@@ -805,8 +802,7 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
-          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: project, title: 项目文件, type: file, extensions: [.csproj], required: true}
           - {key: package, title: NuGet 包 ID, type: input, required: true}
           - {key: version, title: 包的确切版本, type: input, required: true}
       - id: run
@@ -819,8 +815,7 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
-          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: project, title: 项目文件, type: file, extensions: [.csproj], required: true}
           - {key: package, title: NuGet 包 ID, type: input, required: true}
           - {key: dryRun, title: 仅预览变更, type: bool, value: false}
       - id: run
@@ -833,8 +828,7 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
-          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: project, title: 项目文件, type: file, extensions: [.csproj], required: true}
       - id: run
         call: run
         params: {action: list, form: {expr: 'steps.form'}}
@@ -845,8 +839,7 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
-          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: project, title: 项目文件, type: file, extensions: [.csproj], required: true}
       - id: run
         call: run
         params: {action: restore, form: {expr: 'steps.form'}}
@@ -857,8 +850,7 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
-          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: project, title: 项目文件, type: file, extensions: [.csproj], required: true}
           - {key: dryRun, title: 仅预览变更, type: bool, value: false}
       - id: run
         call: run
@@ -870,7 +862,7 @@ functions:
     steps:
       - id: form
         fields:
-          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: directory, title: 项目目录, type: file, mode: directory, required: true}
       - id: run
         call: run
         params: {action: doctor, form: {expr: 'steps.form'}}
