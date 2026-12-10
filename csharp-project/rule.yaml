@@ -1,0 +1,876 @@
+id: csharp-project
+title: C# 项目管理
+description: 在 Windows 上管理 .NET Framework 4.8 项目，支持初始化、构建、测试和 NuGet 包管理。
+platforms: [windows]
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="13" fill="#603A94"/>
+    <path d="M30 22a13 13 0 1 0 0 20m11-22-4 24m14-24-4 24m-12-16h19m-21 8h19" fill="none" stroke="#FFF" stroke-width="4" stroke-linecap="round"/>
+  </svg>
+
+templates:
+  scriptState:
+    inputs: [directory]
+    steps:
+      - id: path
+        use: getPathInfo
+        params:
+          path: {expr: 'pathJoin("windows", inputs.directory, "manage_csharp_project.cmd")'}
+      - id: notFile
+        when: {expr: 'steps.path.exists && steps.path.type != "file"'}
+        finish:
+          result: failed
+          message: {expr: 'concat("目标不是普通文件：", steps.path.absolutePath)'}
+      - id: source
+        value: |
+          @echo off
+          setlocal DisableDelayedExpansion
+          set "CP_FILE=%~f0"
+          set CP_COUNT=0
+          :read_arg
+          if "%~1"=="" goto run
+          set "CP_ARG_%CP_COUNT%=%~1"
+          set /a CP_COUNT+=1 >nul
+          shift
+          goto read_arg
+          :run
+          powershell.exe -NoProfile -Command "$a=@(for($i=0;$i -lt [int]$env:CP_COUNT;$i++){[Environment]::GetEnvironmentVariable('CP_ARG_'+$i)}); $s=[IO.File]::ReadAllText($env:CP_FILE); & ([scriptblock]::Create($s.Substring($s.LastIndexOf('#==PS==')+8))) @a"
+          exit /b %errorlevel%
+          #==PS==
+          $ErrorActionPreference = 'Stop'
+          $uiLanguage = (Get-UICulture).TwoLetterISOLanguageName
+          function UiText($english, $chinese) {
+              if ($uiLanguage -eq 'zh') {
+                  return $chinese
+              }
+              return $english
+          }
+          $commands = [ordered]@{
+              init = '--name NAME --type console|library|winforms|wpf [--path DIR] [--dep-dir RELATIVE_DIR]'
+              build = '[--configuration Debug|Release]'
+              test = '[--configuration Debug|Release]'
+              add = '--package ID --version VERSION'
+              remove = '--package ID [--dry-run]'
+              restore = ''
+              list = ''
+              clean = '[--dry-run]'
+              doctor = ''
+          }
+          $fx = "$env:windir\Microsoft.NET\Framework64\v4.0.30319"
+          if (!(Test-Path "$fx\MSBuild.exe")) {
+              $fx = "$env:windir\Microsoft.NET\Framework\v4.0.30319"
+          }
+          $menuLabels = @{
+              init = '初始化项目'
+              build = '构建项目'
+              test = '运行测试'
+              add = '添加包'
+              remove = '移除包'
+              list = '列出包'
+              restore = '还原依赖'
+              clean = '清理构建产物'
+              doctor = '检查环境'
+          }
+          $descriptions = @{
+              init = 'Create a project and a runnable example.'
+              build = 'Restore missing packages and compile the project.'
+              test = 'Build and run the companion test project.'
+              add = 'Install a managed package and update project references.'
+              remove = 'Remove a package from the manifest and project references.'
+              list = 'List the package IDs and versions in the project manifest.'
+              restore = 'Restore missing packages at their recorded versions.'
+              clean = 'Delete recorded build outputs; keep untracked files.'
+              doctor = 'Report available .NET Framework build tools.'
+          }
+          $optionsHelp = [ordered]@{
+              name = (UiText 'Project and output assembly name.' '项目名称及输出程序集名称。')
+              type = (UiText 'Project template: console, library, winforms or wpf.' '项目模板：console、library、winforms 或 wpf。')
+              path = (UiText 'Project directory; defaults to the script directory.' '项目目录，默认使用脚本所在目录。')
+              'dep-dir' = (UiText 'Relative runtime DLL directory; omit to place DLLs beside the assembly.' '依赖 DLL 的相对子目录，省略时放在程序集旁边。')
+              configuration = (UiText 'Debug or Release; defaults to Release.' 'Debug 或 Release，默认 Release。')
+              package = (UiText 'NuGet package ID.' 'NuGet 包名。')
+              version = (UiText 'Exact NuGet package version.' '确切的 NuGet 包版本号。')
+              'dry-run' = (UiText 'Preview changes without modifying files.' '预览变更，不修改文件。')
+          }
+          if ($uiLanguage -eq 'zh') {
+              $descriptions = $menuLabels
+          } else {
+              $menuLabels = $descriptions
+          }
+          function Help($cmd) {
+              Write-Host (UiText 'C# project manager (.NET Framework 4.8). Run without arguments for the interactive menu.' 'C# 项目管理工具（.NET Framework 4.8）。无参数运行进入交互菜单。')
+              foreach ($action in $commands.Keys) {
+                  if ($cmd -and $action -ne $cmd) {
+                      continue
+                  }
+                  Write-Host ("  {0,-8} {1}" -f $action, $descriptions[$action])
+                  if ($cmd) {
+                      Write-Host ((UiText "Usage: {0} {1} {2}" "用法：{0} {1} {2}") -f (Split-Path $env:CP_FILE -Leaf), $action, $commands[$action])
+                      foreach ($key in $optionsHelp.Keys) {
+                          if ($commands[$action].Contains("--$key")) {
+                              Write-Host ("  --{0,-15} {1}" -f $key, $optionsHelp[$key])
+                          }
+                      }
+                  }
+              }
+              if ($cmd -notin 'init','doctor') {
+                  Write-Host (UiText '  --project FILE     Select a project; otherwise search beside the script, then the current directory and parents.' '  --project FILE     指定项目；默认先找脚本同目录，再从当前目录向上查找。')
+              }
+              Write-Host (UiText '  -h, --help         Show help. Use COMMAND --help for command options.' '  -h, --help         显示帮助。使用 COMMAND --help 查看命令参数。')
+          }
+          function Required($key) {
+              if (!$opt[$key]) {
+                  throw (UiText "Missing --$key" "缺少参数 --$key")
+              }
+              $opt[$key]
+          }
+          function Init {
+              $name = Required name
+              $kind = Required type
+              $path = if ($opt.path) {
+                  $opt.path
+              } else {
+                  Split-Path -Parent $env:CP_FILE
+              }
+              if ($name -notmatch '^[\p{L}_][\p{L}\d_.-]*$') {
+                  throw (UiText 'Invalid project name.' '项目名称无效。')
+              }
+              if ($kind -notin 'console','library','winforms','wpf') {
+                  throw (UiText 'Unknown template.' '未知的项目模板。')
+              }
+              if ((Test-Path -LiteralPath $path) -and (!(Test-Path -LiteralPath $path -PathType Container) -or (Get-ChildItem -Force -LiteralPath $path | Where-Object {
+                  $_.FullName -ne $env:CP_FILE
+              }))) {
+                  throw (UiText "Cannot initialize $path. Select an empty directory or one containing only this script." "不能初始化 $path ：请选择空目录，或仅含当前脚本的目录。")
+              }
+              $depDir = ([string]$opt['dep-dir']).Trim().Replace('/', '\')
+              if ($depDir) {
+                  foreach ($part in $depDir.Split('\')) {
+                      if ($part -notmatch '^[\p{L}\d_-][\p{L}\d _.-]*$' -or $part -match '[. ]$|^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') {
+                          throw (UiText 'Use a relative dependency directory, e.g. lib or vendor\managed.' '请使用相对依赖目录，例如 lib 或 vendor\managed。')
+                      }
+                  }
+              }
+              $target = 'Exe'
+              $refs = @('System','System.Core')
+              $body = 'System.Console.WriteLine("Hello, world!");'
+              switch ($kind) {
+                  library {
+                      $target = 'Library'
+                  }
+                  winforms {
+                      $target = 'WinExe'
+                      $refs += 'System.Drawing','System.Windows.Forms'
+                      $body = 'System.Windows.Forms.Application.Run(new System.Windows.Forms.Form { Text = "Hello, world!" });'
+                  }
+                  wpf {
+                      $target = 'WinExe'
+                      $refs += 'WindowsBase','PresentationCore','PresentationFramework','System.Xaml'
+                      $body = 'new System.Windows.Application().Run(new System.Windows.Window { Title = "Hello, world!" });'
+                  }
+              }
+              $src = "internal static class Program`r`n{`r`n    [System.STAThread]`r`n    private static void Main()`r`n    {`r`n        $body`r`n    }`r`n}"
+              if ($kind -eq 'library') {
+                  $src = "public static class Greeting`r`n{`r`n    public const string Message = `"Hello, world!`";`r`n}"
+              }
+              foreach ($d in 'src','assets','tests') {
+                  [void][IO.Directory]::CreateDirectory((Join-Path $path $d))
+              }
+              Set-Content -LiteralPath "$path\src\Example.cs" -Value $src -Encoding UTF8
+              $items = ($refs | ForEach-Object {
+                  "    <Reference Include=`"$_`" />"
+              }) -join "`r`n"
+              $xml = @"
+          <Project ToolsVersion="4.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+            <PropertyGroup>
+              <ProjectGuid>{$([guid]::NewGuid())}</ProjectGuid>
+              <Configuration Condition="'`$(Configuration)' == ''">Debug</Configuration>
+              <OutputType>$target</OutputType>
+              <AssemblyName>$name</AssemblyName>
+              <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+              <OutputPath>output\`$(Configuration)\</OutputPath>
+              <Optimize Condition="'`$(Configuration)' == 'Release'">true</Optimize>
+              <DebugSymbols Condition="'`$(Configuration)' == 'Debug'">true</DebugSymbols>
+            </PropertyGroup>
+            <ItemGroup>
+          $items
+              <Compile Include="src\**\*.cs" />
+            </ItemGroup>
+            <Import Project="`$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+          </Project>
+          "@
+              if ($depDir) {
+                  $layout = @"
+            <PropertyGroup><DependencyDirectory>$depDir</DependencyDirectory></PropertyGroup>
+            <Target Name="ApplyDependencyDirectory" BeforeTargets="_CopyFilesMarkedCopyLocal" Condition="'@(ReferenceCopyLocalPaths)' != ''">
+              <ItemGroup>
+                <ReferenceCopyLocalPaths>
+                  <DestinationSubDirectory>`$(DependencyDirectory)\%(ReferenceCopyLocalPaths.DestinationSubDirectory)</DestinationSubDirectory>
+                </ReferenceCopyLocalPaths>
+              </ItemGroup>
+            </Target>
+          </Project>
+          "@
+                  $xml = $xml.Replace('</Project>', $layout)
+                  if ($kind -ne 'library') {
+                      # 仅在需要加载外部程序集时，才交付带探测路径的运行时配置。
+                      $config = '<configuration><runtime><assemblyBinding xmlns="urn:schemas-microsoft-com:asm.v1"><probing privatePath="' + $depDir + '" /></assemblyBinding></runtime></configuration>'
+                      Set-Content -LiteralPath "$path\assets\dependency.config" -Value $config -Encoding UTF8
+                      $xml = $xml.Replace('    </ItemGroup>', '      <AppConfigWithTargetPath Include="assets\dependency.config" Condition="''@(AppConfigWithTargetPath)'' == '''' "><TargetPath>$(TargetFileName).config</TargetPath></AppConfigWithTargetPath>' + [Environment]::NewLine + '    </ItemGroup>')
+                  }
+              }
+              Set-Content -LiteralPath "$path\$name.csproj" -Value $xml -Encoding UTF8
+              Set-Content -LiteralPath "$path\.gitignore" -Value "output/`r`nobj/`r`nbin/`r`npackages/`r`n.vs/`r`n*.user" -Encoding ASCII
+          }
+          function Nuget {
+              $exe = "$env:TEMP\csharp_project\tools\nuget\6.14.0\nuget.exe"
+              $hash = '92DBED160DDEE0F64B901E907439E021211B428E57C089ECC12FC38DCC4BD9A5'
+              if (!(Test-Path -LiteralPath $exe)) {
+                  [void][IO.Directory]::CreateDirectory((Split-Path $exe))
+                  $tmp = "$exe.$PID.tmp"
+                  try {
+                      [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                      Invoke-WebRequest 'https://dist.nuget.org/win-x86-commandline/v6.14.0/nuget.exe' -UseBasicParsing -OutFile $tmp
+                      if ((Get-FileHash $tmp).Hash -ne $hash) {
+                          throw (UiText 'Invalid NuGet download.' '下载的 NuGet 工具校验失败。')
+                      }
+                      [IO.File]::Move($tmp,$exe)
+                  } finally {
+                      [IO.File]::Delete($tmp)
+                  }
+              }
+              if ((Get-FileHash $exe).Hash -ne $hash) {
+                  throw (UiText "Invalid cached tool: $exe" "缓存的工具校验失败：$exe")
+              }
+              $exe
+          }
+          function FindProject {
+              if ($opt.project) {
+                  return (Get-Item -LiteralPath $opt.project).FullName
+              }
+              $beside = @(Get-ChildItem -LiteralPath (Split-Path $env:CP_FILE) -Filter *.csproj -File)
+              if ($beside.Count -eq 1) {
+                  return $beside[0].FullName
+              }
+              if ($beside.Count -gt 1) {
+                  throw (UiText 'Specify --project FILE.' '请通过 --project FILE 指定项目。')
+              }
+              $d = Get-Item .
+              while ($d) {
+                  $files = @(Get-ChildItem -LiteralPath $d.FullName -Filter *.csproj -File)
+                  if ($files.Count -eq 1) {
+                      return $files[0].FullName
+                  }
+                  if ($files.Count -gt 1) {
+                      break
+                  }
+                  $d = $d.Parent
+              }
+              throw (UiText 'Specify --project FILE.' '请通过 --project FILE 指定项目。')
+          }
+          function Restore {
+              if (!(Test-Path $manifest)) {
+                  return
+              }
+              foreach ($p in ([xml](Get-Content $manifest -Raw)).packages.package) {
+                  if (!(Test-Path -LiteralPath "$cache\$($p.id).$($p.version)\$($p.id).$($p.version).nupkg")) {
+                      & (Nuget) restore $manifest -PackagesDirectory $cache -NonInteractive
+                      if ($LASTEXITCODE) {
+                          throw (UiText 'Restore failed.' '依赖还原失败。')
+                      }
+                      break
+                  }
+              }
+          }
+          function Build($target) {
+              $cfg = $opt.configuration
+              if (!$cfg) {
+                  $cfg = 'Release'
+              }
+              if ($cfg -notin 'Release','Debug') {
+                  throw (UiText 'Invalid configuration.' '构建模式无效，请选择 Debug 或 Release。')
+              }
+              $flags = @('/nologo','/v:minimal',"/t:$target","/p:Configuration=$cfg")
+              if (!(Test-Path "${env:ProgramFiles(x86)}\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8\mscorlib.dll")) {
+                  if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full').Release -lt 528040) {
+                      throw (UiText '.NET Framework 4.8 is required.' '需要 .NET Framework 4.8。')
+                  }
+                  $flags += "/p:FrameworkPathOverride=$fx","/p:TargetFrameworkDirectory=$fx"
+              }
+              & "$fx\MSBuild.exe" $project @flags
+              if ($LASTEXITCODE) {
+                  throw (UiText 'MSBuild failed.' 'MSBuild 构建失败。')
+              }
+          }
+          function CleanOutputs {
+              $files = @{
+              }
+              $dirs = @{
+              }
+              $output = "$root\output"
+              $names = @([IO.Path]::GetFileName($project),([IO.Path]::GetFileNameWithoutExtension($project)+'.Tests.csproj'))
+              foreach ($base in "$root\obj","$root\tests\obj") {
+                  if (!(Test-Path -LiteralPath $base)) {
+                      continue
+                  }
+                  foreach ($record in Get-ChildItem -LiteralPath $base -Recurse -File -Filter '*.FileListAbsolute.txt') {
+                      if ($record.Name.Replace('.FileListAbsolute.txt','') -notin $names) {
+                          continue
+                      }
+                      foreach ($line in (@([IO.File]::ReadAllLines($record.FullName))+@($record.FullName))) {
+                          if (![IO.Path]::IsPathRooted($line)) {
+                              continue
+                          }
+                          $path = [IO.Path]::GetFullPath($line)
+                          if (!$path.StartsWith($output+'\','OrdinalIgnoreCase') -and !$path.StartsWith($base+'\','OrdinalIgnoreCase') -and !$path.StartsWith("$root\tests\output\",'OrdinalIgnoreCase')) {
+                              continue
+                          }
+                          if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+                              continue
+                          }
+                          $item = Get-Item -LiteralPath $path -Force
+                          $parent = $item.Directory
+                          while ($parent.FullName -ne $root) {
+                              if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                                  throw (UiText "Refusing linked directory: $parent" "不处理链接目录：$parent")
+                              }
+                              $dirs[$parent.FullName] = $true
+                              $parent = $parent.Parent
+                          }
+                          $files[$path] = $true
+                      }
+                  }
+              }
+              foreach ($path in ($files.Keys | Sort-Object)) {
+                  if ($opt['dry-run']) {
+                      Write-Host (UiText "Would delete: $path" "将删除：$path")
+                  }
+                  else {
+                      Remove-Item -LiteralPath $path
+                      Write-Host (UiText "Deleted: $path" "已删除：$path")
+                  }
+              }
+              if ($opt['dry-run']) {
+                  return
+              }
+              if (Test-Path -LiteralPath $output -PathType Container) {
+                  $dirs[$output] = $true
+              }
+              foreach ($dir in ($dirs.Keys | Sort-Object Length -Descending)) {
+                  if ($dir -eq "$root\tests") {
+                      continue
+                  }
+                  if (!([IO.Directory]::EnumerateFileSystemEntries($dir) | Select-Object -First 1)) {
+                      [IO.Directory]::Delete($dir)
+                  }
+              }
+              if (Test-Path -LiteralPath $output) {
+                  Write-Host (UiText "Keeping unrecorded files or directories: $output" "保留未登记文件或目录：$output")
+              }
+          }
+          function Run($cmd) {
+              if ($cmd -eq 'doctor') {
+                  Write-Host (UiText "Framework tools: $fx" "框架工具目录：$fx")
+                  foreach ($f in 'MSBuild.exe','csc.exe','Microsoft.WinFX.targets','WPF\PresentationFramework.dll') {
+                      Write-Host "$f : $(Test-Path "$fx\$f")"
+                  }
+                  return
+              }
+              if ($cmd -eq 'init') {
+                  Init
+                  return
+              }
+              $project = FindProject
+              $root = Split-Path $project
+              $manifest = "$root\packages.config"
+              $cache = "$root\packages"
+              switch ($cmd) {
+                  build {
+                      Restore
+                      Build Build
+                  }
+                  clean {
+                      CleanOutputs
+                  }
+                  test {
+                      $test = Join-Path $root ('tests\'+[IO.Path]::GetFileNameWithoutExtension($project)+'.Tests.csproj')
+                      if (!(Test-Path $test)) {
+                          throw (UiText "Missing test project: $test" "找不到测试项目：$test")
+                      }
+                      Restore
+                      $project = $test
+                      Build RunTests
+                  }
+                  list {
+                      if (Test-Path $manifest) {
+                          ([xml](Get-Content $manifest -Raw)).packages.package | ForEach-Object {
+                              Write-Host ($_.id + ' ' + $_.version)
+                          }
+                      }
+                  }
+                  restore {
+                      Restore
+                  }
+                  add {
+                      EditPackages $true
+                  }
+                  remove {
+                      EditPackages $false
+                  }
+              }
+          }
+          function EditPackages($adding) {
+              $id = Required package
+              if ($id -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$') {
+                  throw (UiText 'Invalid package ID.' '包名无效。')
+              }
+              $doc = New-Object Xml.XmlDocument
+              $doc.Load($project)
+              $ns = $doc.DocumentElement.NamespaceURI
+              $pkgs = New-Object Xml.XmlDocument
+              if (Test-Path $manifest) {
+                  $pkgs.Load($manifest)
+              } else {
+                  $pkgs.LoadXml('<packages/>')
+              }
+              $entry = $pkgs.SelectSingleNode("/packages/package[translate(@id,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='$($id.ToLowerInvariant())']")
+              if (!$adding) {
+                  if (!$entry) {
+                      throw (UiText 'Package not found.' '找不到指定的包。')
+                  }
+                  if ($opt['dry-run']) {
+                      Write-Host (UiText "Would remove references to $id" "将移除对 $id 的引用")
+                      return
+                  }
+                  Restore
+                  foreach ($other in $pkgs.SelectNodes('/packages/package')) {
+                      if ($other -eq $entry) {
+                          continue
+                      }
+                      $spec = ReadSpec "$cache\$($other.id).$($other.version)"
+                      if ($spec.SelectNodes("//*[local-name()='dependency']") | Where-Object {
+                          $_.id -eq $id
+                      }) {
+                          throw (UiText "Required by $($other.id)" "包 $($other.id) 仍依赖此包")
+                      }
+                  }
+                  $prefix = "packages\$($entry.id).$($entry.version)\"
+                  foreach ($r in @($doc.SelectNodes("//*[local-name()='Reference']"))) {
+                      if (([string]$r.HintPath).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+                          [void]$r.ParentNode.RemoveChild($r)
+                      }
+                  }
+                  foreach ($c in @($doc.SelectNodes("//*[local-name()='Content']"))) {
+                      if ($c.GetAttribute('Include').StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+                          [void]$c.ParentNode.RemoveChild($c)
+                      }
+                  }
+                  [void]$pkgs.DocumentElement.RemoveChild($entry)
+              } else {
+                  $version = Required version
+                  if ($version -notmatch '^\d+[.\w-]*$') {
+                      throw (UiText 'Use an exact package version.' '请指定确切的包版本号。')
+                  }
+                  if ($entry) {
+                      throw (UiText 'Package already present.' '项目中已存在此包。')
+                  }
+                  $tmp = Join-Path $env:TEMP ('csharp_add_'+[guid]::NewGuid())
+                  [void][IO.Directory]::CreateDirectory($tmp)
+                  try {
+                      & (Nuget) install $id -Version $version -Framework net48 -OutputDirectory $tmp -NonInteractive -PackageSaveMode nupkg
+                      if ($LASTEXITCODE) {
+                          throw (UiText 'Package resolution failed.' '包依赖解析失败。')
+                      }
+                      $group = $doc.CreateElement('ItemGroup',$ns)
+                      [void]$doc.DocumentElement.AppendChild($group)
+                      foreach ($d in Get-ChildItem $tmp -Directory) {
+                          $spec = ReadSpec $d.FullName
+                          $meta = $spec.package.metadata
+                          $existing = $pkgs.packages.package | Where-Object {
+                              $_.id -eq $meta.id
+                          }
+                          if ($existing) {
+                              if ($existing.version -ne $meta.version) {
+                                  throw (UiText "Version conflict: $($meta.id)" "包版本冲突：$($meta.id)")
+                              }
+                              continue
+                          }
+                          foreach ($special in 'build','buildTransitive','content','contentFiles','runtimes','tools','analyzers') {
+                              if (Test-Path "$($d.FullName)\$special") {
+                                  throw (UiText "Unsupported package assets: $($meta.id)/$special" "不支持的包资源：$($meta.id)/$special")
+                              }
+                          }
+                          $libs = @()
+                          foreach ($tf in 'net48','net472','net471','net47','net462','net461','net46','net452','net451','net45','net403','net40','net35','net20','netstandard2.0') {
+                              if (Test-Path "$($d.FullName)\lib\$tf") {
+                                  $libs = @(Get-ChildItem "$($d.FullName)\lib\$tf" -Filter *.dll -File)
+                                  break
+                              }
+                          }
+                          if (!$libs.Count) {
+                              throw (UiText "No supported managed DLLs: $($meta.id)" "包中没有支持的托管 DLL：$($meta.id)")
+                          }
+                          foreach ($dll in $libs) {
+                              $r = $doc.CreateElement('Reference',$ns)
+                              $r.SetAttribute('Include',$dll.BaseName)
+                              $h = $doc.CreateElement('HintPath',$ns)
+                              $h.InnerText = 'packages\'+$dll.FullName.Substring($tmp.Length+1)
+                              [void]$r.AppendChild($h)
+                              [void]$group.AppendChild($r)
+                          }
+                          $p = $pkgs.CreateElement('package')
+                          $p.SetAttribute('id',$meta.id)
+                          $p.SetAttribute('version',$meta.version)
+                          $p.SetAttribute('targetFramework','net48')
+                          [void]$pkgs.DocumentElement.AppendChild($p)
+                      }
+                      [void][IO.Directory]::CreateDirectory($cache)
+                      foreach ($d in Get-ChildItem $tmp -Directory) {
+                          if (!(Test-Path "$cache\$($d.Name)")) {
+                              Move-Item -LiteralPath $d.FullName -Destination $cache
+                          }
+                      }
+                  } finally {
+                      Remove-Item -LiteralPath $tmp -Recurse -Force
+                  }
+              }
+              $doc.Save($project)
+              $pkgs.Save($manifest)
+          }
+          function ReadSpec($dir) {
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $file = Get-ChildItem $dir -Filter *.nupkg -File | Select-Object -First 1
+              $z = [IO.Compression.ZipFile]::OpenRead($file.FullName)
+              try {
+                  $e = $z.Entries | Where-Object {
+                      $_.FullName -match '^[^/]+\.nuspec$'
+                  } | Select-Object -First 1
+                  $stream = $e.Open()
+                  $xml = New-Object Xml.XmlDocument
+                  $xml.Load($stream)
+                  return $xml
+              } finally {
+                  $z.Dispose()
+              }
+          }
+          try {
+              $interactive = !$args.Count
+              do {
+                  $opt = @{
+                  }
+                  if ($interactive) {
+                      Write-Host (UiText 'Project manager' '项目管理')
+                      foreach ($action in $commands.Keys) {
+                          Write-Host ('  {0,-8} {1}' -f $action, $menuLabels[$action])
+                      }
+                      Write-Host (UiText '  q        Quit' '  q        退出')
+                      $cmd = Read-Host (UiText 'Command' '命令')
+                      if (!$cmd -or $cmd -eq 'q') {
+                          break
+                      }
+                      if (!$commands.Contains($cmd)) {
+                          continue
+                      }
+                      if ($cmd -notin 'init','doctor') {
+                          $opt.project = Read-Host (UiText 'Project path (Enter to prefer a project beside the script)' '项目路径（回车优先使用脚本同目录项目）')
+                      }
+                      $labels = @{
+                          path = (UiText 'Project directory (Enter for the script directory; otherwise enter the full directory)' '项目目录（回车使用脚本所在目录；其他位置请填完整项目目录）')
+                          'dep-dir' = (UiText 'Dependency DLL subdirectory (e.g. lib; Enter to place beside the program)' '依赖 DLL 子目录（例如 lib；回车放在程序旁边）')
+                          name = (UiText 'Project name' '项目名称')
+                          type = (UiText 'Project type (console / library / winforms / wpf)' '项目类型（console 控制台 / library 类库 / winforms 窗体 / wpf 桌面窗口）')
+                          configuration = (UiText 'Build configuration (Debug / Release; Enter for Release)' '构建模式（Debug 调试 / Release 发布，回车默认 Release）')
+                          package = (UiText 'NuGet package ID' 'NuGet 包名')
+                          version = (UiText 'Package version' '包版本号')
+                      }
+                      foreach ($m in [regex]::Matches($commands[$cmd],'--([a-z-]+)')) {
+                          $key = $m.Groups[1].Value
+                          if ($key -eq 'dry-run') {
+                              $opt[$key] = (Read-Host (UiText 'Preview only? (y / n; Enter for n)' '仅预览而不执行？（y 是 / n 否，回车默认 n）')) -eq 'y'
+                          } else {
+                              $opt[$key] = Read-Host $labels[$key]
+                          }
+                      }
+                      try {
+                          Run $cmd
+                      } catch {
+                          Write-Host $_ -ForegroundColor Red
+                      }
+                  } else {
+                      $cmd = $args[0]
+                      if ($args -contains '--help' -or $args -contains '-h') {
+                          Help $(if ($commands.Contains($cmd)) {
+                              $cmd
+                          })
+                          exit 0
+                      }
+                      if (!$commands.Contains($cmd)) {
+                          throw (UiText 'Unknown command. See --help.' '未知命令，请查看 --help。')
+                      }
+                      for ($i = 1;$i -lt $args.Count;$i++) {
+                          $flag = $args[$i]
+                          if ($flag -notmatch '^--([a-z-]+)$') {
+                              throw (UiText "Invalid option: $flag" "参数格式无效：$flag")
+                          }
+                          $key = $Matches[1]
+                          if ($key -ne 'project' -and $commands[$cmd] -notmatch ([regex]::Escape($flag)+'\b')) {
+                              throw (UiText "Unknown option: $flag" "未知参数：$flag")
+                          }
+                          if ($key -eq 'dry-run') {
+                              $opt[$key] = $true
+                          } else {
+                              $i++
+                              if ($i -ge $args.Count -or $args[$i] -like '--*') {
+                                  throw (UiText "Missing value: $flag" "缺少参数值：$flag")
+                              }
+                              $opt[$key] = $args[$i]
+                          }
+                      }
+                      Run $cmd
+                  }
+              } while ($interactive)
+              exit 0
+          } catch {
+              [Console]::Error.WriteLine($_.Exception.Message)
+              exit 1
+          }
+      - id: content
+        value: {expr: 'encodeText(join(split(steps.source, "\n"), "\r\n"), "UTF-8")'}
+      - id: installed
+        when: {expr: 'steps.path.exists'}
+        use: readFile
+        params:
+          path: {expr: 'steps.path.absolutePath'}
+    outputs:
+      path: {expr: 'steps.path.absolutePath'}
+      exists: {expr: 'steps.path.exists'}
+      current: {expr: 'steps.installed.content == steps.content || steps.installed.content == encodeText(steps.source, "UTF-8")'}
+      content: {expr: 'steps.content'}
+
+  run:
+    inputs: [action, form]
+    steps:
+      - id: script
+        call: scriptState
+        params:
+          directory: {expr: 'inputs.form.directory'}
+      - id: missing
+        when: {expr: '!steps.script.exists'}
+        finish:
+          result: failed
+          message: {expr: 'concat("未找到 ", steps.script.path, "。请先在该目录安装脚本。")'}
+      - id: outdated
+        when: {expr: '!steps.script.current'}
+        finish:
+          result: failed
+          message: {expr: 'concat(steps.script.path, " 与内置脚本不一致。请使用「安装或更新脚本」更新后再执行。")'}
+      - id: confirm
+        when: {expr: '(inputs.action == "remove" || inputs.action == "clean") && inputs.form.dryRun != true'}
+        fields:
+          - key: proceed
+            type: bool
+            title:
+              expr: >-
+                concat("确认", if(inputs.action == "remove", concat("移除包 ", inputs.form.package, " 及项目中的对应引用"), "清理已登记的构建产物"),
+                  "？项目：", coalesce(inputs.form.project, concat("从 ", inputs.form.directory, " 自动查找")))
+            value: false
+      - id: cancelled
+        when: {expr: 'steps.confirm != null && steps.confirm.proceed != true'}
+        finish:
+          result: success
+          message: 已取消。
+      - id: args
+        value:
+          - {expr: 'inputs.action'}
+          - {expr: 'if(inputs.form.name != null, "--name", null)'}
+          - {expr: 'inputs.form.name'}
+          - {expr: 'if(inputs.form.type != null, "--type", null)'}
+          - {expr: 'inputs.form.type'}
+          - {expr: 'if(inputs.form.path != null, "--path", null)'}
+          - {expr: 'inputs.form.path'}
+          - {expr: 'if(coalesce(inputs.form.depDir, "") != "", "--dep-dir", null)'}
+          - {expr: 'inputs.form.depDir'}
+          - {expr: 'if(inputs.form.project != null, "--project", null)'}
+          - {expr: 'inputs.form.project'}
+          - {expr: 'if(inputs.form.configuration != null, "--configuration", null)'}
+          - {expr: 'inputs.form.configuration'}
+          - {expr: 'if(inputs.form.package != null, "--package", null)'}
+          - {expr: 'inputs.form.package'}
+          - {expr: 'if(inputs.form.version != null, "--version", null)'}
+          - {expr: 'inputs.form.version'}
+          - {expr: 'if(inputs.form.dryRun == true, "--dry-run", null)'}
+      - id: execute
+        use: runCommand
+        params:
+          command: {expr: 'steps.script.path'}
+          cwd: {expr: 'inputs.form.directory'}
+          args: {expr: 'filter(steps.args, a, a != null && a != "")'}
+      - id: output
+        value: {expr: 'trim(concat(steps.execute.stdout, "\n", steps.execute.stderr))'}
+      - id: failed
+        when: {expr: 'steps.execute.exitCode != 0'}
+        finish:
+          result: failed
+          message: {expr: 'trim(concat("执行失败（退出码 ", toString(steps.execute.exitCode), "）\n", steps.output))'}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'if(steps.output != "", steps.output, if(inputs.action == "list", "项目尚未登记 NuGet 包。", "命令已完成。"))'}
+
+functions:
+  - id: install
+    title: 安装或更新脚本
+    group: 脚本管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+      - id: script
+        call: scriptState
+        params:
+          directory: {expr: 'steps.form.directory'}
+      - id: current
+        when: {expr: 'steps.script.current'}
+        finish:
+          result: success
+          message: {expr: 'concat("脚本已是当前版本：", steps.script.path)'}
+      - id: confirm
+        when: {expr: 'steps.script.exists'}
+        fields:
+          - key: replace
+            title: {expr: 'concat("确认用内置版本覆盖 ", steps.script.path, "？此文件中的本地修改将被替换。")'}
+            type: bool
+            value: false
+      - id: cancelled
+        when: {expr: 'steps.script.exists && steps.confirm.replace != true'}
+        finish:
+          result: success
+          message: 已取消更新。
+      - id: write
+        use: createFile
+        params:
+          path: {expr: 'steps.script.path'}
+          content: {expr: 'steps.script.content'}
+          overwrite: {expr: 'steps.script.exists'}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat(if(steps.script.exists, "已更新：", "已安装："), steps.write.path)'}
+
+  - id: init
+    title: 初始化项目
+    group: 项目管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: name, title: 项目名称, type: input, required: true}
+          - {key: type, title: 项目模板, type: select, value: console, options: [{label: 控制台应用, value: console}, {label: 类库, value: library}, {label: Windows 窗体应用, value: winforms}, {label: WPF 应用, value: wpf}]}
+          - {key: path, title: 项目目录（留空使用脚本所在目录，须为空或仅有脚本）, type: file, mode: directory}
+          - {key: depDir, title: 依赖 DLL 的相对子目录（留空放在程序集旁）, type: input}
+      - id: run
+        call: run
+        params: {action: init, form: {expr: 'steps.form'}}
+
+  - id: build
+    title: 构建项目
+    group: 项目管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: configuration, title: 构建模式, type: select, value: Release, options: [{label: Release, value: Release}, {label: Debug, value: Debug}]}
+      - id: run
+        call: run
+        params: {action: build, form: {expr: 'steps.form'}}
+
+  - id: test
+    title: 运行测试
+    group: 项目管理
+    steps:
+      - id: form
+        title: 运行 tests 下配套测试项目的 RunTests 目标
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: configuration, title: 构建模式, type: select, value: Release, options: [{label: Release, value: Release}, {label: Debug, value: Debug}]}
+      - id: run
+        call: run
+        params: {action: test, form: {expr: 'steps.form'}}
+
+  - id: add
+    title: 添加 NuGet 包
+    group: 依赖管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: package, title: NuGet 包 ID, type: input, required: true}
+          - {key: version, title: 包的确切版本, type: input, required: true}
+      - id: run
+        call: run
+        params: {action: add, form: {expr: 'steps.form'}}
+
+  - id: remove
+    title: 移除 NuGet 包
+    group: 依赖管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: package, title: NuGet 包 ID, type: input, required: true}
+          - {key: dryRun, title: 仅预览变更, type: bool, value: false}
+      - id: run
+        call: run
+        params: {action: remove, form: {expr: 'steps.form'}}
+
+  - id: list
+    title: 查看 NuGet 包
+    group: 依赖管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+      - id: run
+        call: run
+        params: {action: list, form: {expr: 'steps.form'}}
+
+  - id: restore
+    title: 还原 NuGet 包
+    group: 依赖管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+      - id: run
+        call: run
+        params: {action: restore, form: {expr: 'steps.form'}}
+
+  - id: clean
+    title: 清理构建产物
+    group: 项目管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+          - {key: project, title: 项目文件（可选，留空自动查找）, type: file, extensions: [.csproj]}
+          - {key: dryRun, title: 仅预览变更, type: bool, value: false}
+      - id: run
+        call: run
+        params: {action: clean, form: {expr: 'steps.form'}}
+
+  - id: doctor
+    title: 检查构建环境
+    group: 项目管理
+    steps:
+      - id: form
+        fields:
+          - {key: directory, title: 脚本所在目录, type: file, mode: directory, required: true}
+      - id: run
+        call: run
+        params: {action: doctor, form: {expr: 'steps.form'}}
