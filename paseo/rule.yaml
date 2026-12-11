@@ -415,33 +415,34 @@ templates:
   editCodexPair:
     inputs: [directory, files, create]
     steps:
-      - id: load
-        when: {expr: 'inputs.files.config.data != null && inputs.files.config.data != encodeText("", "UTF-8")'}
-        fields:
-          - {key: original, type: bool, value: false, title: 载入现有 TOML 到编辑框（命令行会显示原文，可能包含密钥）}
       - id: original
-        when: {expr: 'steps.load.original == true'}
-        value: {expr: 'decodeText(inputs.files.config.data, "UTF-8")'}
+        value:
+          config: {expr: 'if(inputs.files.config.data == null, "", decodeText(inputs.files.config.data, "UTF-8"))'}
+          auth: {expr: 'if(inputs.files.auth.data == null, "", decodeText(inputs.files.auth.data, "UTF-8"))'}
       - id: form
         fields:
           - key: content
-            title: {expr: 'concat(if(steps.original == null, "TOML 配置（留空保留现状）：", "编辑 TOML 配置："), inputs.files.config.path)'}
+            title: {expr: 'concat("编辑 TOML 配置：", inputs.files.config.path)'}
             type: textarea
-            value: {expr: 'steps.original'}
+            value: {expr: 'steps.original.config'}
           - key: auth
             title: {expr: 'concat("认证 JSON（留空保留，输入 null 移除文件）：", inputs.files.auth.path)'}
             type: textarea
+            value: {expr: 'steps.original.auth'}
       - id: content
         value: {expr: 'coalesce(steps.form.content, "")'}
       - id: credential
         value: {expr: 'trim(coalesce(steps.form.auth, ""))'}
+      # 浏览器文本框提交时会将 CRLF 转为 LF；原文未变时保留文件字节和 BOM。
+      - id: keepAuth
+        value: {expr: 'steps.credential == "" || steps.form.auth == steps.original.auth || steps.form.auth == join(split(steps.original.auth, "\r\n"), "\n")'}
       - id: invalid
-        when: {expr: 'steps.credential != "" && steps.credential != "null" && typeOf(parseJson(steps.credential)) != "object"'}
+        when: {expr: '!steps.keepAuth && steps.credential != "null" && typeOf(parseJson(steps.credential)) != "object"'}
         finish: {result: failed, message: auth.json 须为 JSON 对象。}
       - id: config
-        value: {expr: 'if(steps.content == steps.original || (steps.content == "" && steps.original == null && !inputs.create), inputs.files.config.data, encodeText(steps.content, "UTF-8"))'}
+        value: {expr: 'if(!inputs.create && (steps.content == steps.original.config || steps.content == join(split(steps.original.config, "\r\n"), "\n")), inputs.files.config.data, encodeText(steps.content, "UTF-8"))'}
       - id: auth
-        value: {expr: 'if(steps.credential == "", inputs.files.auth.data, if(steps.credential == "null", null, encodeText(steps.form.auth, "UTF-8")))'}
+        value: {expr: 'if(steps.keepAuth, inputs.files.auth.data, if(steps.credential == "null", null, encodeText(steps.form.auth, "UTF-8")))'}
       - id: changed
         value: {expr: 'steps.config != inputs.files.config.data || steps.auth != inputs.files.auth.data'}
       - {id: dir, when: {expr: 'steps.changed'}, use: createDirectory, params: {path: {expr: 'inputs.directory'}}}
