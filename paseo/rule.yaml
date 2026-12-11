@@ -1139,17 +1139,17 @@ functions:
         value:
           expr: >-
             sort(distinct(filter(map(toArray(steps.contents.entries), f,
-              if(f.name == "current-provider", "原始配置", coalesce(regexExtract(f.name, "^config-(.+)[.]toml$", 1), regexExtract(f.name, "^auth-(.+)[.]json$", 1)))), n, n != null)), "asc", "text")
+              coalesce(regexExtract(f.name, "^config-(.+)[.]toml$", 1), regexExtract(f.name, "^auth-(.+)[.]json$", 1))), n, n != null && n != "原始配置")), "asc", "text")
       - {id: marker, call: codexFile, params: {path: {expr: 'concat(steps.home, "/current-provider")'}}}
+      - id: marked
+        when: {expr: 'steps.marker.data != null'}
+        value: {expr: 'trim(decodeText(steps.marker.data, "UTF-8"))'}
       - id: active
-        value: {expr: 'if(steps.marker.data == null, "原始配置", trim(decodeText(steps.marker.data, "UTF-8")))'}
-      - id: badMarker
-        when: {expr: 'steps.active == "" || contains(steps.active, "\\") || regexExtract(steps.active, "[[:cntrl:]/:*?\"<>|]") != null'}
-        finish: {result: failed, message: current-provider 中的名称无效。}
+        value: {expr: 'first(steps.names, n, n == steps.marked)'}
       - id: pick
         fields:
           - key: action
-            title: {expr: 'concat("当前：", steps.active, "。选择操作")'}
+            title: {expr: 'concat("当前：", coalesce(steps.active, "未使用命名配置"), "。选择操作")'}
             type: select
             required: true
             value: create
@@ -1182,8 +1182,8 @@ functions:
         when: {expr: 'steps.pick.action == "switch" && steps.name == steps.active'}
         finish: {result: success, message: 所选配置已在使用中。}
       - id: activeDelete
-        when: {expr: 'steps.pick.action == "delete" && (steps.name == steps.active || steps.name == "原始配置")'}
-        finish: {result: failed, message: 原始配置和正在使用的配置不能删除。}
+        when: {expr: 'steps.pick.action == "delete" && steps.name == steps.active'}
+        finish: {result: failed, message: 正在使用的配置不能删除。}
       - {id: selected, call: codexPair, params: {home: {expr: 'steps.home'}, name: {expr: 'steps.name'}}}
       - id: live
         when: {expr: 'steps.pick.action == "switch" || (steps.pick.action == "edit" && steps.name == steps.active)'}
@@ -1209,14 +1209,11 @@ functions:
         call: writeCodexPair
         params: {files: {expr: 'steps.selected'}, config: null, auth: null}
       - id: pending
-        when: {expr: 'steps.pick.action == "switch"'}
+        when: {expr: 'steps.pick.action == "switch" && steps.active != null'}
         call: codexPair
         params: {home: {expr: 'steps.home'}, name: {expr: 'steps.active'}}
-      - id: collision
-        when: {expr: 'steps.pick.action == "switch" && steps.marker.data == null && (steps.pending.config.data != null || steps.pending.auth.data != null) && (steps.live.config.data != null || steps.live.auth.data != null)'}
-        finish: {result: failed, message: 已有名为「原始配置」的文件，请先为它们改名，以便保存当前默认配置。}
       - id: snapshot
-        when: {expr: 'steps.pick.action == "switch" && (steps.marker.data != null || steps.live.config.data != null || steps.live.auth.data != null)'}
+        when: {expr: 'steps.pending != null'}
         call: writeCodexPair
         params: {files: {expr: 'steps.pending'}, config: {expr: 'steps.live.config.data'}, auth: {expr: 'steps.live.auth.data'}}
       - id: activate
