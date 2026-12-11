@@ -1208,14 +1208,6 @@ functions:
         when: {expr: 'steps.pick.action == "delete"'}
         call: writeCodexPair
         params: {files: {expr: 'steps.selected'}, config: null, auth: null}
-      - id: pending
-        when: {expr: 'steps.pick.action == "switch" && steps.active != null'}
-        call: codexPair
-        params: {home: {expr: 'steps.home'}, name: {expr: 'steps.active'}}
-      - id: snapshot
-        when: {expr: 'steps.pending != null'}
-        call: writeCodexPair
-        params: {files: {expr: 'steps.pending'}, config: {expr: 'steps.live.config.data'}, auth: {expr: 'steps.live.auth.data'}}
       - id: activate
         when: {expr: 'steps.pick.action == "switch"'}
         call: writeCodexPair
