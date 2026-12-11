@@ -267,6 +267,7 @@ templates:
         value: {expr: 'coalesce(steps.file.realPath, steps.file.absolutePath)'}
     outputs:
       file: {expr: 'steps.file.absolutePath'}
+      home: {expr: 'steps.directory.path'}
       target: {expr: 'steps.target'}
       directory: {expr: 'pathJoin(steps.system.platform, steps.target, "..")'}
       exists: {expr: 'steps.file.exists'}
@@ -339,6 +340,118 @@ templates:
         finish:
           result: success
           message: {expr: 'concat("已保存配置：", steps.config.file)'}
+
+  codexFile:
+    inputs: [path]
+    steps:
+      - {id: info, use: getPathInfo, params: {path: {expr: 'inputs.path'}}}
+      - id: link
+        when: {expr: 'steps.info.type == "link" && steps.info.realPath != null'}
+        use: getPathInfo
+        params: {path: {expr: 'steps.info.realPath'}}
+      - id: invalid
+        when: {expr: 'steps.info.exists && steps.info.type != "file" && steps.link.type != "file"'}
+        finish: {result: failed, message: {expr: 'concat("配置路径需要指向普通文件：", steps.info.absolutePath)'}}
+      - id: original
+        when: {expr: 'steps.info.exists'}
+        use: readFile
+        params: {path: {expr: 'steps.info.absolutePath'}}
+    outputs:
+      path: {expr: 'coalesce(steps.info.realPath, steps.info.absolutePath)'}
+      link: {expr: 'steps.info.type == "link"'}
+      data: {expr: 'steps.original.content'}
+
+  codexPair:
+    inputs: [home, name]
+    steps:
+      - id: suffix
+        value: {expr: 'if(inputs.name == "", "", concat("-", inputs.name))'}
+      - id: config
+        call: codexFile
+        params: {path: {expr: 'concat(inputs.home, "/config", steps.suffix, ".toml")'}}
+      - id: auth
+        call: codexFile
+        params: {path: {expr: 'concat(inputs.home, "/auth", steps.suffix, ".json")'}}
+    outputs:
+      config: {expr: 'steps.config'}
+      auth: {expr: 'steps.auth'}
+
+  # 两个文件共享同一套回滚。null 表示文件不存在，零字节文件仍按原样保留。
+  writeCodexFile:
+    inputs: [file, data]
+    steps:
+      - id: saved
+        when: {expr: 'inputs.data != null && inputs.data != inputs.file.data'}
+        use: createFile
+        params: {path: {expr: 'inputs.file.path'}, content: {expr: 'inputs.data'}, overwrite: {expr: 'inputs.file.data != null'}}
+      - id: undoCreate
+        rollbackFor: saved
+        when: {expr: 'inputs.file.data == null'}
+        use: deleteFile
+        params: {path: {expr: 'inputs.file.path'}}
+      - id: undoEdit
+        rollbackFor: saved
+        when: {expr: 'inputs.file.data != null'}
+        use: createFile
+        params: {path: {expr: 'inputs.file.path'}, content: {expr: 'inputs.file.data'}, overwrite: true}
+      - id: keepLink
+        when: {expr: 'inputs.data == null && inputs.file.link'}
+        finish: {result: failed, message: {expr: 'concat("配置是符号链接，无法将它切换为缺失状态：", inputs.file.path)'}}
+      - id: removed
+        when: {expr: 'inputs.data == null && inputs.file.data != null'}
+        use: deleteFile
+        params: {path: {expr: 'inputs.file.path'}}
+      - id: undoRemove
+        rollbackFor: removed
+        use: createFile
+        params: {path: {expr: 'inputs.file.path'}, content: {expr: 'inputs.file.data'}}
+
+  writeCodexPair:
+    inputs: [files, config, auth]
+    steps:
+      - {id: config, call: writeCodexFile, params: {file: {expr: 'inputs.files.config'}, data: {expr: 'inputs.config'}}}
+      - {id: auth, call: writeCodexFile, params: {file: {expr: 'inputs.files.auth'}, data: {expr: 'inputs.auth'}}}
+
+  editCodexPair:
+    inputs: [directory, files, create]
+    steps:
+      - id: load
+        when: {expr: 'inputs.files.config.data != null && inputs.files.config.data != encodeText("", "UTF-8")'}
+        fields:
+          - {key: original, type: bool, value: false, title: 载入现有 TOML 到编辑框（命令行会显示原文，可能包含密钥）}
+      - id: original
+        when: {expr: 'steps.load.original == true'}
+        value: {expr: 'decodeText(inputs.files.config.data, "UTF-8")'}
+      - id: form
+        fields:
+          - key: content
+            title: {expr: 'concat(if(steps.original == null, "TOML 配置（留空保留现状）：", "编辑 TOML 配置："), inputs.files.config.path)'}
+            type: textarea
+            value: {expr: 'steps.original'}
+          - key: auth
+            title: {expr: 'concat("认证 JSON（留空保留，输入 null 移除文件）：", inputs.files.auth.path)'}
+            type: textarea
+      - id: content
+        value: {expr: 'coalesce(steps.form.content, "")'}
+      - id: credential
+        value: {expr: 'trim(coalesce(steps.form.auth, ""))'}
+      - id: invalid
+        when: {expr: 'steps.credential != "" && steps.credential != "null" && typeOf(parseJson(steps.credential)) != "object"'}
+        finish: {result: failed, message: auth.json 须为 JSON 对象。}
+      - id: config
+        value: {expr: 'if(steps.content == steps.original || (steps.content == "" && steps.original == null && !inputs.create), inputs.files.config.data, encodeText(steps.content, "UTF-8"))'}
+      - id: auth
+        value: {expr: 'if(steps.credential == "", inputs.files.auth.data, if(steps.credential == "null", null, encodeText(steps.form.auth, "UTF-8")))'}
+      - id: changed
+        value: {expr: 'steps.config != inputs.files.config.data || steps.auth != inputs.files.auth.data'}
+      - {id: dir, when: {expr: 'steps.changed'}, use: createDirectory, params: {path: {expr: 'inputs.directory'}}}
+      - id: save
+        call: writeCodexPair
+        params: {files: {expr: 'inputs.files'}, config: {expr: 'steps.config'}, auth: {expr: 'steps.auth'}}
+    outputs:
+      config: {expr: 'steps.config'}
+      auth: {expr: 'steps.auth'}
+      changed: {expr: 'steps.changed'}
 
   # 启停、升级或卸载前确认本机 daemon 状态；近期心跳与 CLI 结果冲突时中止操作。
   localStateForChange:
@@ -1000,15 +1113,123 @@ functions:
           name: codex
           label: Codex CLI
 
-  # 打开当前 Codex 的 config.toml 供编辑，提交后保存文本。
   - id: configCodex
     group: Codex CLI 管理
     title: 编辑 Codex CLI 配置
     steps:
-      - id: edit
-        call: editAgentConfig
+      - {id: settings, call: agentConfigPath, params: {name: codex}}
+      - {id: active, call: codexPair, params: {home: {expr: 'steps.settings.home'}, name: ""}}
+      - {id: edit, call: editCodexPair, params: {directory: {expr: 'steps.settings.home'}, files: {expr: 'steps.active'}, create: false}}
+      - id: done
+        finish: {result: success, message: {expr: 'if(steps.edit.changed, "已保存当前 Codex CLI 配置。", "当前配置未变更。")'}}
+
+  - id: manageCodexProfiles
+    group: Codex CLI 管理
+    title: 管理供应商配置
+    steps:
+      - {id: settings, call: agentConfigPath, params: {name: codex}}
+      - {id: home, value: {expr: 'steps.settings.home'}}
+      - {id: dir, use: getPathInfo, params: {path: {expr: 'steps.home'}}}
+      - id: contents
+        when: {expr: 'steps.dir.exists'}
+        use: listDirectory
+        params: {path: {expr: 'steps.home'}}
+      - id: names
+        value:
+          expr: >-
+            sort(distinct(filter(map(toArray(steps.contents.entries), f,
+              if(f.name == "current-provider", "原始配置", coalesce(regexExtract(f.name, "^config-(.+)[.]toml$", 1), regexExtract(f.name, "^auth-(.+)[.]json$", 1)))), n, n != null)), "asc", "text")
+      - {id: marker, call: codexFile, params: {path: {expr: 'concat(steps.home, "/current-provider")'}}}
+      - id: active
+        value: {expr: 'if(steps.marker.data == null, "原始配置", trim(decodeText(steps.marker.data, "UTF-8")))'}
+      - id: badMarker
+        when: {expr: 'steps.active == "" || contains(steps.active, "\\") || regexExtract(steps.active, "[[:cntrl:]/:*?\"<>|]") != null'}
+        finish: {result: failed, message: current-provider 中的名称无效。}
+      - id: pick
+        fields:
+          - key: action
+            title: {expr: 'concat("当前：", steps.active, "。选择操作")'}
+            type: select
+            required: true
+            value: create
+            options:
+              - {label: 新增配置, value: create}
+              - {label: 编辑配置, value: edit, when: {expr: 'listLength(steps.names) > 0'}}
+              - {label: 切换配置, value: switch, when: {expr: 'listLength(steps.names) > 0'}}
+              - {label: 删除配置, value: delete, when: {expr: 'listLength(steps.names) > 0'}}
+      - id: new
+        when: {expr: 'steps.pick.action == "create"'}
+        fields:
+          - {key: name, title: 供应商配置名称, type: input, required: true}
+      - id: select
+        when: {expr: 'steps.pick.action != "create"'}
+        fields:
+          - key: name
+            title: 供应商配置
+            type: select
+            required: true
+            options: {from: {expr: 'steps.names'}}
+      - id: name
+        value: {expr: 'coalesce(steps.select.name, trim(coalesce(steps.new.name, "")))'}
+      - id: invalid
+        when: {expr: 'steps.name == "" || contains(steps.name, "\\") || regexExtract(steps.name, "[[:cntrl:]/:*?\"<>|]") != null'}
+        finish: {result: failed, message: 名称不能包含路径分隔符或文件名禁用字符。}
+      - id: duplicate
+        when: {expr: 'steps.pick.action == "create" && (steps.name == "原始配置" || any(steps.names, n, equalsIgnoreCase(n, steps.name)))'}
+        finish: {result: failed, message: 名称已使用，请换一个名称。}
+      - id: alreadyActive
+        when: {expr: 'steps.pick.action == "switch" && steps.name == steps.active'}
+        finish: {result: success, message: 所选配置已在使用中。}
+      - id: activeDelete
+        when: {expr: 'steps.pick.action == "delete" && (steps.name == steps.active || steps.name == "原始配置")'}
+        finish: {result: failed, message: 原始配置和正在使用的配置不能删除。}
+      - {id: selected, call: codexPair, params: {home: {expr: 'steps.home'}, name: {expr: 'steps.name'}}}
+      - id: live
+        when: {expr: 'steps.pick.action == "switch" || (steps.pick.action == "edit" && steps.name == steps.active)'}
+        call: codexPair
+        params: {home: {expr: 'steps.home'}, name: ""}
+      - id: editor
+        when: {expr: 'steps.pick.action == "create" || steps.pick.action == "edit"'}
+        call: editCodexPair
         params:
-          name: codex
+          directory: {expr: 'steps.home'}
+          files: {expr: 'coalesce(steps.live, steps.selected)'}
+          create: {expr: 'steps.pick.action == "create"'}
+      - id: updateCopy
+        when: {expr: 'steps.pick.action == "edit" && steps.name == steps.active'}
+        call: writeCodexPair
+        params: {files: {expr: 'steps.selected'}, config: {expr: 'steps.editor.config'}, auth: {expr: 'steps.editor.auth'}}
+      - id: confirm
+        when: {expr: 'steps.pick.action == "delete"'}
+        call: confirmUninstall
+        params: {prompt: {expr: 'concat("删除「", steps.name, "」的供应商配置和对应的认证文件？")'}}
+      - id: delete
+        when: {expr: 'steps.pick.action == "delete"'}
+        call: writeCodexPair
+        params: {files: {expr: 'steps.selected'}, config: null, auth: null}
+      - id: pending
+        when: {expr: 'steps.pick.action == "switch"'}
+        call: codexPair
+        params: {home: {expr: 'steps.home'}, name: {expr: 'steps.active'}}
+      - id: collision
+        when: {expr: 'steps.pick.action == "switch" && steps.marker.data == null && (steps.pending.config.data != null || steps.pending.auth.data != null) && (steps.live.config.data != null || steps.live.auth.data != null)'}
+        finish: {result: failed, message: 已有名为「原始配置」的文件，请先为它们改名，以便保存当前默认配置。}
+      - id: snapshot
+        when: {expr: 'steps.pick.action == "switch" && (steps.marker.data != null || steps.live.config.data != null || steps.live.auth.data != null)'}
+        call: writeCodexPair
+        params: {files: {expr: 'steps.pending'}, config: {expr: 'steps.live.config.data'}, auth: {expr: 'steps.live.auth.data'}}
+      - id: activate
+        when: {expr: 'steps.pick.action == "switch"'}
+        call: writeCodexPair
+        params: {files: {expr: 'steps.live'}, config: {expr: 'steps.selected.config.data'}, auth: {expr: 'steps.selected.auth.data'}}
+      - id: record
+        when: {expr: 'steps.pick.action == "switch"'}
+        call: writeCodexFile
+        params: {file: {expr: 'steps.marker'}, data: {expr: 'encodeText(steps.name, "UTF-8")'}}
+      - id: done
+        finish:
+          result: success
+          message: {expr: 'concat("「", steps.name, "」", if(steps.pick.action == "switch", "已启用，新启动的 Codex 将读取该配置。", if(steps.pick.action == "delete", "已删除。", "已保存。")))'}
 
   # 显示 OpenCode CLI 的版本、命令路径和当前配置文件的位置及存在状态。
   - id: statusOpenCode
