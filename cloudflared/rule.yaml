@@ -1118,14 +1118,26 @@ functions:
     group: API 认证
     title: 设置或更换 API Token
     steps:
+      - id: settings
+        call: settings
+      - id: file
+        use: getPathInfo
+        params: {path: {expr: 'steps.settings.token'}}
+      - id: saved
+        when: {expr: 'steps.file.exists'}
+        use: readFile
+        params: {path: {expr: 'steps.settings.token'}, encoding: UTF-8}
+      - id: current
+        value: {expr: 'trim(coalesce(steps.saved.content, ""))'}
       - id: form
         fields:
-          - {key: token, title: Cloudflare API Token, type: input, required: true}
+          - {key: token, title: Cloudflare API Token, type: input, required: true, value: {expr: 'steps.current'}}
       - id: invalid
         when: {expr: 'regexExtract(steps.form.token, "^[!-~]+$") != steps.form.token'}
         finish: {result: failed, message: 请输入单行 API Token，内容中不能包含空格。}
-      - id: settings
-        call: settings
+      - id: unchanged
+        when: {expr: 'steps.form.token == steps.current'}
+        finish: {result: success, message: Cloudflare API Token 未变更。}
       - id: folder
         use: createDirectory
         params: {path: {expr: 'steps.settings.dir'}}
