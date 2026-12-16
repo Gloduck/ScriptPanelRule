@@ -36,6 +36,63 @@ templates:
       stdout: {expr: 'steps.process.stdout'}
       stderr: {expr: 'steps.process.stderr'}
 
+  tokenUsageRange:
+    steps:
+      - id: form
+        fields:
+          - key: days
+            title: 统计周期
+            type: select
+            required: true
+            value: "7"
+            options:
+              - {label: 今天, value: "1"}
+              - {label: 近 7 天, value: "7"}
+              - {label: 近 30 天, value: "30"}
+    outputs:
+      days: {expr: 'steps.form.days'}
+      label: {expr: 'if(steps.form.days == "1", "今天", concat("近 ", steps.form.days, " 天"))'}
+
+  tokenUsageReport:
+    inputs: [label, data, total]
+    steps:
+      - id: report
+        call: checkedCommand
+        params:
+          command: node
+          args:
+            - -e
+            - |-
+              const openCodeCounts = t => [t.input + t.cache.read + t.cache.write, t.output + t.reasoning, t.cache.read, t.cache.write, t.reasoning];
+              // OpenCode 单列缓存和推理，并可能对同一个模型细分多个变体。
+              function openCodeGroups(models) {
+                const groups = new Map();
+                for (const {model, tokens} of models) {
+                  const key = JSON.stringify([model.providerID || '未知', model.id || '未知']);
+                  const v = openCodeCounts(tokens), prev = groups.get(key);
+                  groups.set(key, prev ? v.map((n, i) => n + prev[i]) : v);
+                }
+                return groups;
+              }
+              const [label, raw, reported] = process.argv.slice(1), data = JSON.parse(raw);
+              const rows = Array.from(data.rows || openCodeGroups(data), ([key, v]) => [JSON.parse(key).join('/'), v]);
+              const count = ([input, output]) => input + output;
+              const counted = rows.reduce((a, [, v]) => a.map((n, i) => n + v[i]), [0, 0, 0, 0, 0]);
+              const all = reported === 'null' ? counted : openCodeCounts(JSON.parse(reported));
+              const rest = all.map((n, i) => n - counted[i]);
+              if (count(rest) > 0) rows.push(['未归属（含上下文压缩）', rest]);
+              const formatTokens = new Intl.NumberFormat('en', {notation: 'compact', maximumFractionDigits: 2}).format;
+              function line(name, [input, output, read, write, reasoning]) {
+                return `${name}：${formatTokens(input + output)} ｜ 输入 ${formatTokens(input)}（缓存读 ${formatTokens(read)}、写 ${formatTokens(write)}）｜ 输出 ${formatTokens(output)}（推理 ${formatTokens(reasoning)}）`;
+              }
+              console.log(label + ' Token 用量\n' + line('合计', all));
+              for (const [name, v] of rows.sort((a, b) => count(b[1]) - count(a[1]))) console.log(line(name, v));
+            - {expr: 'inputs.label'}
+            - {expr: 'inputs.data'}
+            - {expr: 'toJson(inputs.total)'}
+      - id: done
+        finish: {result: success, message: {expr: 'steps.report.stdout'}}
+
   # 在当前 PATH 中查找 npm，缺失时提前结束安装、升级或卸载。
   requireNpm:
     steps:
@@ -1114,6 +1171,113 @@ functions:
           name: codex
           label: Codex CLI
 
+  - id: codexTokenUsage
+    group: Codex CLI 管理
+    title: 查看 Codex Token 用量
+    steps:
+      - {id: range, call: tokenUsageRange}
+      - {id: system, use: getSystemInfo}
+      - id: home
+        call: envDirectory
+        params: {name: CODEX_HOME, fallback: {expr: 'pathJoin(steps.system.platform, steps.system.userHome, ".codex")'}}
+      - id: scan
+        call: checkedCommand
+        params:
+          command: node
+          args:
+            - -e
+            - |-
+              const fs = require('node:fs'), path = require('node:path'), readline = require('node:readline');
+              const [home, days] = process.argv.slice(1), now = new Date(), start = new Date(now);
+              start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - Number(days) + 1);
+              const models = new Map(), responses = new Set(), modernTurns = new Set(), snapshots = new Map();
+              const sources = new Map(), parents = new Set();
+              const counts = u => [u.input_tokens || 0, u.output_tokens || 0, u.cached_input_tokens || 0,
+                u.cache_write_input_tokens || 0, u.reasoning_output_tokens || 0];
+              function add(provider, model, v, time) {
+                if (!(time >= start && time <= now)) return;
+                const key = JSON.stringify([provider || '未知', model || '未知']);
+                const sums = models.get(key) || [0, 0, 0, 0, 0];
+                models.set(key, sums.map((n, i) => n + v[i]));
+              }
+              async function scan(file, checkParent = false) {
+                let input = fs.createReadStream(file);
+                if (file.endsWith('.zst')) {
+                  const decompress = require('node:zlib').createZstdDecompress;
+                  if (!decompress) throw Error('读取压缩会话需要支持 Zstandard 的 Node.js。');
+                  input = input.pipe(decompress());
+                }
+                let id, parent, owner, provider, model, turn, previous;
+                for await (const line of readline.createInterface({input, crlfDelay: Infinity})) {
+                  let row; try { row = JSON.parse(line); } catch { continue; }
+                  const p = row.payload || {}, time = Date.parse(row.timestamp);
+                  if (row.type === 'session_meta') {
+                    if (!id) { id = p.id; parent = p.forked_from_id; }
+                    if (checkParent && parent) parents.add(parent);
+                    owner = p.id; provider = p.model_provider; model = null;
+                  } else if (row.type === 'turn_context') {
+                    turn = p.turn_id || turn; model = p.model || model;
+                  } else if (row.type === 'event_msg' && p.type === 'thread_settings_applied') {
+                    owner = p.thread_id || id;
+                    provider = p.thread_settings?.model_provider_id || provider; model = p.thread_settings?.model || model;
+                  } else if (row.type === 'event_msg' && ['task_started', 'turn_started'].includes(p.type)) {
+                    turn = p.turn_id;
+                  } else if (row.type === 'token_usage_record' && p.usage && p.thread_id === id) {
+                    // 分叉会复制父线程记录。只计原线程的响应，每个响应一次。
+                    turn = p.turn_id || turn; modernTurns.add(turn || id);
+                    if (checkParent || time < start || time > now) continue;
+                    const key = JSON.stringify([id, p.response_id]);
+                    if (!responses.has(key)) add(provider, p.model || model, counts(p.usage), time);
+                    responses.add(key);
+                  } else if (row.type === 'event_msg' && p.type === 'token_count' && p.info?.total_token_usage) {
+                    const total = counts(p.info.total_token_usage);
+                    const last = p.info.last_token_usage;
+                    const delta = last ? counts(last) : total.map((n, i) => Math.max(0, n - (previous?.[i] || 0)));
+                    const changed = !previous || total.some((n, i) => n !== previous[i]);
+                    previous = total;
+                    if (!changed || owner !== id) continue;
+                    const scope = turn || id || file, key = JSON.stringify([scope, total]);
+                    // 旧版分叉可能重写父快照的时间，按原回合和累计值排除窗口外的副本。
+                    if (checkParent) {
+                      if (time < start) snapshots.delete(key);
+                      continue;
+                    }
+                    if (!(time >= start && time <= now)) continue;
+                    if (parent) parents.add(parent);
+                    if (!snapshots.has(key) || time < snapshots.get(key).time)
+                      snapshots.set(key, {scope, provider, model, delta, time});
+                  }
+                }
+              }
+              async function walk(dir) {
+                let files;
+                try { files = await fs.promises.readdir(dir, {withFileTypes: true}); }
+                catch (e) { if (e.code === 'ENOENT') return; throw e; }
+                for (const f of files) {
+                  const p = path.join(dir, f.name);
+                  if (f.isDirectory()) await walk(p);
+                  else if (f.isFile() && /\.jsonl(?:\.zst)?$/.test(f.name)) {
+                    const name = f.name.replace(/\.jsonl(?:\.zst)?$/, '');
+                    const id = name.startsWith('rollout-') ? name.split('_')[0].slice(-36) : name;
+                    if (!sources.has(id)) sources.set(id, []);
+                    sources.get(id).push(p);
+                    if ((await fs.promises.stat(p)).mtime >= start) await scan(p);
+                  }
+                }
+              }
+              (async () => {
+                for (const dir of ['sessions', 'archived_sessions']) await walk(path.join(home, dir));
+                for (const parent of parents) for (const p of sources.get(parent) || []) await scan(p, true);
+                // 同一回合可能同时有逐响应记录和累计快照；旧版回合才使用快照。
+                for (const s of snapshots.values()) if (!modernTurns.has(s.scope)) add(s.provider, s.model, s.delta, s.time);
+                console.log(JSON.stringify({rows: [...models]}));
+              })().catch(e => { console.error(e.message); process.exitCode = 1; });
+            - {expr: 'steps.home.path'}
+            - {expr: 'steps.range.days'}
+      - id: show
+        call: tokenUsageReport
+        params: {label: {expr: 'steps.range.label'}, data: {expr: 'steps.scan.stdout'}, total: null}
+
   - id: configCodex
     group: Codex CLI 管理
     title: 编辑 Codex CLI 配置
@@ -1231,6 +1395,50 @@ functions:
         params:
           name: opencode
           label: OpenCode
+
+  - id: openCodeTokenUsage
+    group: OpenCode 管理
+    title: 查看 OpenCode Token 用量
+    steps:
+      - {id: range, call: tokenUsageRange}
+      - id: help
+        call: checkedCommand
+        params: {command: opencode, args: [stats, --help]}
+      - id: native
+        value: {expr: 'contains(concat(steps.help.stdout, steps.help.stderr), "--json")'}
+      - id: stats
+        when: {expr: 'steps.native'}
+        call: checkedCommand
+        params: {command: opencode, args: [stats, --standalone, --days, {expr: 'steps.range.days'}, --json]}
+      - id: sql
+        when: {expr: '!steps.native'}
+        value: >-
+          WITH usage AS (
+          SELECT data->>'$.providerID' AS provider,data->>'$.modelID' AS model,
+          coalesce(data->>'$.tokens.input',0) AS input,coalesce(data->>'$.tokens.output',0) AS output,
+          coalesce(data->>'$.tokens.reasoning',0) AS reasoning,coalesce(data->>'$.tokens.cache.read',0) AS r,
+          coalesce(data->>'$.tokens.cache.write',0) AS w,data->>'$.tokens.total' AS total
+          FROM message m JOIN session s ON s.id=m.session_id
+          WHERE data->>'$.role'='assistant' AND json_type(data,'$.tokens')='object'
+          AND coalesce(data->>'$.time.created',m.time_created)>=s.time_created
+          AND coalesce(data->>'$.time.completed',data->>'$.time.created',m.time_created) BETWEEN
+          unixepoch('now','localtime','start of day',(1-DAYS)||' days','utc')*1000 AND unixepoch('subsec')*1000)
+          SELECT json_object('model',json_object('providerID',provider,'id',model),
+          'tokens',json_object('input',sum(input),'output',sum(coalesce(total-input-r-w-reasoning,output)),
+          'reasoning',sum(reasoning),'cache',json_object('read',sum(r),'write',sum(w)))) AS row
+          FROM usage GROUP BY provider,model
+      - id: db
+        when: {expr: '!steps.native'}
+        call: checkedCommand
+        params: {command: opencode, args: [db, {expr: 'join(split(steps.sql, "DAYS"), steps.range.days)'}, --format, json]}
+      - id: report
+        value: {expr: 'if(steps.native, parseJson(steps.stats.stdout), parseJson(steps.db.stdout))'}
+      - id: show
+        call: tokenUsageReport
+        params:
+          label: {expr: 'steps.range.label'}
+          data: {expr: 'toJson(if(steps.native, steps.report.models, map(steps.report, m, parseJson(m.row))))'}
+          total: {expr: 'if(steps.native, steps.report.tokens, null)'}
 
   # 打开当前 OpenCode 配置供编辑，保留 JSON 或 JSONC 原文中的排版和注释。
   - id: configOpenCode
