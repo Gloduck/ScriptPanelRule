@@ -295,4 +295,7 @@ functions:
             expr: >-
               concat("本机连接 127.0.0.1:9876：", steps.states[steps.connection.state],
                 if(steps.connection.state == "ready", concat("\nBlender 版本：", steps.connection.blender, "\n插件版本：", steps.connection.addon), ""),
+                "\n\nCLI 调用方式",
+                "\n查看工具：uvx fastmcp list --command \"uvx mcp-for-blender\"",
+                "\n场景信息：uvx fastmcp call --command \"uvx mcp-for-blender\" get_scene_info",
                 "\n\nMCP 配置（stdio）\n", toJson(steps.config))
