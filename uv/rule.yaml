@@ -1,0 +1,390 @@
+id: uv-env
+title: uv 环境管理
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="#261545"/>
+    <path d="M12 20v15a9 9 0 0 0 18 0V20" fill="none" stroke="#ffb9ee" stroke-width="6" stroke-linecap="round"/>
+    <path d="M36 20l8 24 9-24" fill="none" stroke="#b8ffac" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
+description: 从官方发行包安装 uv 和 uvx，查看、切换与卸载独立版本。
+platforms: [windows, macos, linux]
+
+templates:
+  commands:
+    steps:
+      - {id: uv, use: commandExists, params: {command: uv}}
+      - {id: uvx, use: commandExists, params: {command: uvx}}
+    outputs:
+      uv: {expr: 'steps.uv.path'}
+      uvx: {expr: 'steps.uvx.path'}
+
+  verify:
+    inputs: [uv, uvx]
+    steps:
+      - {id: uv, use: runCommand, params: {command: {expr: 'inputs.uv'}, args: [--version]}}
+      - {id: uvx, use: runCommand, params: {command: {expr: 'inputs.uvx'}, args: [--version]}}
+      - id: version
+        value: {expr: 'regexExtract(steps.uv.stdout, "^uv ([0-9]+[.][0-9]+[.][0-9]+)", 1)'}
+      - id: failed
+        when:
+          expr: >-
+            steps.uv.exitCode != 0 || steps.uvx.exitCode != 0 || steps.version == null ||
+            regexExtract(steps.uvx.stdout, "^uvx? ([0-9]+[.][0-9]+[.][0-9]+)", 1) != steps.version
+        finish: {result: failed, message: uv、uvx 无法正常运行或版本不一致。}
+    outputs:
+      version: {expr: 'steps.version'}
+
+  rootInfo:
+    inputs: [home]
+    steps:
+      - {id: system, use: getSystemInfo}
+      - {id: root, use: getPathInfo, params: {path: {expr: 'inputs.home'}}}
+      - {id: path, value: {expr: 'coalesce(steps.root.realPath, steps.root.absolutePath)'}}
+    outputs:
+      directory: {expr: 'steps.root.type == "directory"'}
+      shared:  # 常用命令目录即使只放了 uv，也应保留目录和 PATH 项。
+        expr: >-
+          pathEquals(steps.system.platform, steps.path, steps.system.userHome) ||
+          pathEquals(steps.system.platform, steps.path, pathJoin(steps.system.platform, steps.system.userHome, ".local", "bin")) ||
+          (steps.system.platform != "windows" && any(split("/bin|/usr/bin|/usr/local/bin|/opt/homebrew/bin", "|"), p, p == steps.path))
+
+  distribution:
+    inputs: [platform, home]
+    steps:
+      - {id: root, call: rootInfo, params: {home: {expr: 'inputs.home'}}}
+      - {id: files, use: listDirectory, params: {path: {expr: 'inputs.home'}}}
+      - id: names
+        value: {expr: 'if(inputs.platform == "windows", split("uv.exe,uvx.exe,uvw.exe", ","), split("uv,uvx", ","))'}
+      - id: invalid
+        when:
+          expr: >-
+            !steps.root.directory || steps.root.shared ||
+            !all(steps.files.entries, f, f.type == "file" && any(steps.names, n, f.name == n)) ||
+            !any(steps.files.entries, f, f.name == steps.names[0]) || !any(steps.files.entries, f, f.name == steps.names[1])
+        finish: {result: failed, message: 请选择仅包含 uv 和 uvx 程序的独立安装目录。}
+    outputs:
+      uv: {expr: 'pathJoin(inputs.platform, inputs.home, steps.names[0])'}
+      uvx: {expr: 'pathJoin(inputs.platform, inputs.home, steps.names[1])'}
+
+  changeEnv:
+    inputs: [scope, name, mode, value]
+    steps:
+      - id: before
+        use: getEnv
+        params: {scope: {expr: 'inputs.scope'}, name: {expr: 'inputs.name'}}
+      - id: write
+        use: setEnv
+        params: {scope: {expr: 'inputs.scope'}, name: {expr: 'inputs.name'}, mode: {expr: 'inputs.mode'}, value: {expr: 'inputs.value'}}
+      - id: undo
+        rollbackFor: write
+        use: setEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+          mode: {expr: 'if(steps.before.isExpanded, "setExpanded", "set")'}
+          value: {expr: 'steps.before.rawValue'}
+
+  clean:
+    inputs: [scope, platform, home]
+    steps:
+      - {id: current, use: getEnv, params: {scope: {expr: 'inputs.scope'}, name: UV_HOME}}
+      - {id: path, use: getEnv, params: {scope: {expr: 'inputs.scope'}, name: PATH}}
+      - id: active
+        value: {expr: 'pathEquals(inputs.platform, steps.current.value, inputs.home)'}
+      - id: fixed
+        when: {expr: 'steps.path.exists && pathListContains(inputs.platform, steps.path.rawValue, inputs.home)'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: remove, value: {expr: 'inputs.home'}}
+      - id: ref
+        value: {expr: 'if(inputs.platform == "windows", "%UV_HOME%", "${UV_HOME}")'}
+      - id: reference
+        when: {expr: 'steps.active && steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.ref)'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: remove, value: {expr: 'steps.ref'}}
+      - id: shortReference
+        when: {expr: 'inputs.platform != "windows" && steps.active && steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, "$UV_HOME")'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: remove, value: "$UV_HOME"}
+      - id: home
+        when: {expr: 'steps.active'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: UV_HOME, mode: set, value: null}
+
+  activate:
+    inputs: [scope, platform, home, paths]
+    steps:
+      - {id: previous, use: getEnv, params: {name: UV_HOME, scope: {expr: 'inputs.scope'}}}
+      - id: previousRoot
+        when: {expr: 'coalesce(steps.previous.value, "") != ""'}
+        call: rootInfo
+        params: {home: {expr: 'steps.previous.value'}}
+      - id: clean
+        when: {expr: 'steps.previousRoot != null && !steps.previousRoot.shared'}
+        call: clean
+        params: {scope: {expr: 'inputs.scope'}, platform: {expr: 'inputs.platform'}, home: {expr: 'steps.previous.value'}}
+      - id: home
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: UV_HOME, mode: set, value: {expr: 'inputs.home'}}
+      - {id: path, use: getEnv, params: {name: PATH, scope: {expr: 'inputs.scope'}}}
+      - id: literalReference  # 保留原本用作目录名的变量标记
+        value:
+          expr: >-
+            steps.path.exists && !steps.path.isExpanded &&
+            regexExtract(steps.path.rawValue, if(inputs.platform == "windows", "%[^%=]+%", "[$]([A-Za-z_][A-Za-z_0-9]*|[{][A-Za-z_][A-Za-z_0-9]*[}])")) != null
+      - id: prepare
+        when: {expr: '!steps.path.isExpanded && !steps.literalReference'}
+        call: changeEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: PATH
+          mode: setExpanded
+          value: {expr: 'if(steps.path.exists, steps.path.rawValue, if(inputs.platform == "windows", "", "${PATH}"))'}
+      - id: bin
+        call: changeEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: PATH
+          mode: prepend
+          value: {expr: 'if(steps.literalReference, inputs.home, if(inputs.platform == "windows", "%UV_HOME%", "${UV_HOME}"))'}
+      - {id: active, call: commands}
+      - id: mismatch
+        when: {expr: '!pathEquals(inputs.platform, steps.active.uv, inputs.paths.uv) || !pathEquals(inputs.platform, steps.active.uvx, inputs.paths.uvx)'}
+        finish: {result: failed, message: 当前 PATH 中的 uv 或 uvx 未指向所选版本。}
+
+functions:
+  - id: install
+    group: 安装管理
+    title: 安装 uv
+    steps:
+      - {id: system, use: getSystemInfo}
+      - id: manifest
+        use: httpRequest
+        params: {method: GET, url: 'https://api.github.com/repos/astral-sh/uv/releases?per_page=10'}
+      - id: unavailable
+        when: {expr: 'steps.manifest.statusCode != 200'}
+        finish: {result: failed, message: 无法获取 uv 发行版本清单。}
+      - id: arch
+        value: {expr: 'if(steps.system.architecture == "x64", "x86_64", if(steps.system.architecture == "x86", "i686", steps.system.architecture))'}
+      - id: target
+        value: {expr: 'if(steps.system.platform == "windows", "pc-windows-msvc.zip", if(steps.system.platform == "macos", "apple-darwin.tar.gz", concat("unknown-linux-", if(steps.system.libc == "musl", "musl", "gnu"), ".tar.gz")))'}
+      - id: package
+        value: {expr: 'concat("uv-", steps.arch, "-", steps.target)'}
+      - id: fallback
+        when: {expr: 'steps.system.platform == "windows" && steps.arch == "aarch64"'}
+        value: {expr: 'concat("uv-x86_64-", steps.target)'}
+      - id: releases
+        value:
+          expr: >-
+            filter(parseJson(steps.manifest.body), r,
+              !r.draft && !r.prerelease && regexExtract(r.tag_name, "^[0-9]+[.][0-9]+[.][0-9]+$") != null &&
+              any(r.assets, a, a.name == steps.package || a.name == steps.fallback))
+      - id: options
+        value: {expr: 'sort(map(steps.releases, r, r.tag_name), "desc", "version")'}
+      - id: noRelease
+        when: {expr: 'listLength(steps.options) == 0'}
+        finish: {result: failed, message: 未找到本机可用的 uv 稳定版。}
+      - id: pick
+        fields:
+          - key: version
+            title: uv 版本
+            type: select
+            required: true
+            options: {from: {expr: 'steps.options'}}
+          - {key: root, title: 安装目录（请选择空目录）, type: file, mode: directory, required: true}
+          - key: githubProxy
+            title: GitHub 下载代理
+            type: select
+            required: true
+            value: direct
+            options:
+              - {label: 直连, value: direct}
+              - {label: 主站 IPv4（gh-proxy.org）, value: gh-proxy.org}
+              - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
+              - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
+              - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
+      - id: scope
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - {id: envAccess, use: checkEnvAccess, params: {scope: {expr: 'steps.scope'}}}
+      - id: envForm
+        when: {expr: 'steps.envAccess.readable && steps.envAccess.writable'}
+        fields:
+          - key: writeEnv
+            title: {expr: 'if(steps.system.isAdmin, "设为系统默认 uv", "设为当前用户的默认 uv")'}
+            type: bool
+            value: false
+      - id: shared
+        value: {expr: 'steps.system.isAdmin && steps.envForm.writeEnv == true'}
+      - {id: root, call: rootInfo, params: {home: {expr: 'steps.pick.root'}}}
+      - id: invalid
+        when: {expr: '!steps.root.directory || steps.root.shared'}
+        finish: {result: failed, message: 请选择独立的空目录，不能安装到共享命令目录或目录链接。}
+      - {id: contents, use: listDirectory, params: {path: {expr: 'steps.pick.root'}}}
+      - id: notEmpty
+        when: {expr: 'listLength(steps.contents.entries) != 0'}
+        finish: {result: failed, message: 安装目录必须为空。}
+      - id: access
+        use: checkPathAccess
+        params: {path: {expr: 'steps.pick.root'}, traverseFor: {expr: 'if(steps.shared, "allUsers", "currentUser")'}}
+      - id: denied
+        when: {expr: '!steps.access.canCreateFile || !steps.access.canCreateDirectory || (steps.shared && steps.access.canTraverse == false)'}
+        finish: {result: failed, message: 安装目录需要可写；系统默认版本还需要普通用户能进入。}
+      - id: release
+        value: {expr: 'first(steps.releases, r, r.tag_name == steps.pick.version)'}
+      - id: asset
+        value: {expr: 'coalesce(first(steps.release.assets, a, a.name == steps.package), first(steps.release.assets, a, a.name == steps.fallback))'}
+      - id: digest
+        value: {expr: 'regexExtract(coalesce(steps.asset.digest, ""), "^sha256:([[:xdigit:]]{64})$", 1)'}
+      - id: noDigest
+        when: {expr: 'steps.digest == null'}
+        finish: {result: failed, message: 发布清单缺少该发行包的 SHA-256。}
+      - id: archive
+        use: downloadFile
+        params:
+          url: {expr: 'if(steps.pick.githubProxy == "direct", steps.asset.browser_download_url, concat("https://", steps.pick.githubProxy, "/", steps.asset.browser_download_url))'}
+          sha256: {expr: 'steps.digest'}
+      - {id: cleanup, rollbackFor: archive, use: deleteDirectory, params: {path: {expr: 'steps.archive.tempDirectory'}, recursive: true}}
+      - id: unpack
+        use: extractArchive
+        params: {path: {expr: 'steps.archive.path'}, emptyDestination: {expr: 'steps.pick.root'}, stripRoot: true}
+      - {id: paths, call: distribution, params: {platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.root'}}}
+      - {id: verify, call: verify, params: {uv: {expr: 'steps.paths.uv'}, uvx: {expr: 'steps.paths.uvx'}}}
+      - id: activate
+        when: {expr: 'steps.envForm.writeEnv == true'}
+        call: activate
+        params: {scope: {expr: 'steps.scope'}, platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.root'}, paths: {expr: 'steps.paths'}}
+      - id: grant
+        when: {expr: 'steps.shared'}
+        use: grantPathAccess
+        params: {path: {expr: 'steps.pick.root'}, to: allUsers, access: readExecute, recursive: true}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已安装 uv ", steps.verify.version, " 到 ", steps.pick.root, if(steps.envForm.writeEnv == true, "，已设为默认版本。", "。"))'}}
+
+  - id: current
+    group: 安装管理
+    title: 查看当前 uv
+    steps:
+      - {id: paths, call: commands}
+      - id: missing
+        when: {expr: 'steps.paths.uv == null || steps.paths.uvx == null'}
+        finish: {result: success, message: {expr: 'concat("uv：", coalesce(steps.paths.uv, "PATH 中未找到"), "\nuvx：", coalesce(steps.paths.uvx, "PATH 中未找到"))'}}
+      - {id: verify, call: verify, params: {uv: {expr: 'steps.paths.uv'}, uvx: {expr: 'steps.paths.uvx'}}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("版本：", steps.verify.version, "\nuv：", steps.paths.uv, "\nuvx：", steps.paths.uvx)'}}
+
+  - id: switch
+    group: 安装管理
+    title: 切换 uv 版本
+    steps:
+      - {id: system, use: getSystemInfo}
+      - id: scope
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - {id: access, use: checkEnvAccess, params: {scope: {expr: 'steps.scope'}}}
+      - id: denied
+        when: {expr: '!steps.access.readable || !steps.access.writable'}
+        finish: {result: failed, message: 无法读写当前范围的环境变量。}
+      - id: pick
+        fields:
+          - {key: home, title: uv 独立安装目录, type: file, mode: directory, required: true}
+      - {id: paths, call: distribution, params: {platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.home'}}}
+      - {id: verify, call: verify, params: {uv: {expr: 'steps.paths.uv'}, uvx: {expr: 'steps.paths.uvx'}}}
+      - id: uv
+        when: {expr: 'steps.system.isAdmin'}
+        use: checkPathAccess
+        params: {path: {expr: 'steps.paths.uv'}, traverseFor: allUsers}
+      - id: uvx
+        when: {expr: 'steps.system.isAdmin'}
+        use: checkPathAccess
+        params: {path: {expr: 'steps.paths.uvx'}, traverseFor: allUsers}
+      - id: inaccessible
+        when: {expr: 'steps.system.isAdmin && (steps.uv.canTraverse == false || steps.uv.canExecute == false || steps.uvx.canTraverse == false || steps.uvx.canExecute == false)'}
+        finish: {result: failed, message: 普通用户无法执行所选 uv 或 uvx，请检查安装目录的访问权限。}
+      - id: activate
+        call: activate
+        params: {scope: {expr: 'steps.scope'}, platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.home'}, paths: {expr: 'steps.paths'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已切换到 uv ", steps.verify.version, "：", steps.pick.home)'}}
+
+  - id: uninstall
+    group: 安装管理
+    title: 卸载指定 uv
+    steps:
+      - {id: system, use: getSystemInfo}
+      - id: pick
+        fields:
+          - {key: root, title: 要卸载的 uv 独立安装目录, type: file, mode: directory, required: true}
+      - {id: paths, call: distribution, params: {platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.root'}}}
+      - id: scope
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: other
+        value: {expr: 'if(steps.system.isAdmin, "user", "system")'}
+      - {id: otherHome, use: getEnv, params: {name: UV_HOME, scope: {expr: 'steps.other'}}}
+      - {id: otherPath, use: getEnv, params: {name: PATH, scope: {expr: 'steps.other'}}}
+      - id: inUse
+        when:
+          expr: >-
+            pathEquals(steps.system.platform, steps.otherHome.value, steps.pick.root) ||
+            (steps.otherPath.exists && pathListContains(steps.system.platform, steps.otherPath.value, steps.pick.root))
+        finish: {result: failed, message: 另一范围的环境变量仍在使用这个 uv，请先调整对应配置。}
+      - {id: access, use: checkPathAccess, params: {path: {expr: 'steps.pick.root'}, recursive: true}}
+      - id: denied
+        when: {expr: 'steps.access.type != "directory" || steps.access.canDelete != true'}
+        finish: {result: failed, message: 无法完整删除所选 uv 安装目录。}
+      - {id: currentHome, use: getEnv, params: {name: UV_HOME, scope: {expr: 'steps.scope'}}}
+      - {id: running, use: getEnv, params: {name: UV_HOME, scope: run}}
+      - id: inherited
+        when: {expr: 'pathEquals(steps.system.platform, steps.running.value, steps.pick.root) && !pathEquals(steps.system.platform, steps.currentHome.value, steps.pick.root)'}
+        finish: {result: failed, message: 当前进程继承了这个 UV_HOME，请先调整外部启动配置，再从新会话卸载。}
+      - id: confirm
+        title: 确认卸载
+        fields:
+          - key: remove
+            title: {expr: 'concat("删除 uv 安装目录 ", steps.pick.root, " 并清理", if(steps.system.isAdmin, "系统", "当前用户"), "环境变量中指向该版本的配置？保留缓存、工具和 Python 环境。")'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
+      - id: clean
+        call: clean
+        params: {scope: {expr: 'steps.scope'}, platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.root'}}
+      - {id: remove, use: deleteDirectory, params: {path: {expr: 'steps.pick.root'}, recursive: true}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已卸载 ", steps.pick.root)'}}
+
+  - id: cleanCache
+    group: 缓存管理
+    title: 清空 uv 缓存
+    steps:
+      - {id: paths, call: commands}
+      - id: missing
+        when: {expr: 'steps.paths.uv == null'}
+        finish: {result: failed, message: 当前 PATH 中找不到 uv，请先启用 uv。}
+      - {id: dir, use: runCommand, params: {command: {expr: 'steps.paths.uv'}, args: [cache, dir]}}
+      - id: unavailable
+        when: {expr: 'steps.dir.exitCode != 0 || trim(steps.dir.stdout) == ""'}
+        finish: {result: failed, message: 无法获取 uv 缓存目录。}
+      - {id: cache, use: getPathInfo, params: {path: {expr: 'trim(steps.dir.stdout)'}}}
+      - id: empty
+        when: {expr: '!steps.cache.exists'}
+        finish: {result: success, message: uv 缓存目录尚未创建，无需清理。}
+      - id: invalid
+        when: {expr: 'steps.cache.type != "directory"'}
+        finish: {result: failed, message: uv 缓存路径不是普通目录。}
+      - id: confirm
+        title: 确认清空 uv 缓存
+        fields:
+          - key: remove
+            title: {expr: 'concat("清空 ", steps.cache.absolutePath, " 下的全部 uv 缓存？再次使用相关工具或依赖时可能需要重新下载。")'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消清空缓存。}
+      - id: clean
+        use: runCommand
+        params: {command: {expr: 'steps.paths.uv'}, args: [cache, clean, --cache-dir, {expr: 'steps.cache.absolutePath'}]}
+      - id: failed
+        when: {expr: 'steps.clean.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("清空 uv 缓存失败。", trim(steps.clean.stderr))'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已清空 uv 缓存：", steps.cache.absolutePath)'}}
