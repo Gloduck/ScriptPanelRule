@@ -83,6 +83,16 @@ templates:
     outputs:
       text: {expr: 'trim(steps.run.stdout)'}
 
+  installPipLauncher:
+    inputs: [prefix, scripts, name]
+    steps:
+      - {id: launcher, use: readFile, params: {path: {expr: 'pathJoin("windows", inputs.prefix, "Scripts", inputs.name)'}}}
+      - id: publish
+        use: createFile
+        params: {path: {expr: 'pathJoin("windows", inputs.scripts, inputs.name)'}, content: {expr: 'steps.launcher.content'}}
+      - {id: undo, rollbackFor: publish, use: deleteFile, params: {path: {expr: 'steps.publish.path'}}}
+      - {id: verify, call: pythonCommand, params: {python: {expr: 'steps.publish.path'}, args: [--version]}}
+
   currentPython:
     steps:
       - {id: system, use: getSystemInfo}
@@ -305,6 +315,25 @@ functions:
         params: {path: {expr: 'steps.archive.path'}, emptyDestination: {expr: 'steps.pick.root'}, stripRoot: true}
       - {id: paths, call: paths, params: {platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.root'}}}
       - {id: verify, call: verify, params: {python: {expr: 'steps.paths.python'}}}
+      - id: buildPip  # Windows 独立包缺少命令入口。用随包 wheel 在临时目录生成，保留解压原件以便回滚。
+        when: {expr: 'steps.system.platform == "windows"'}
+        call: pythonCommand
+        params:
+          python: {expr: 'steps.paths.python'}
+          args: [-I, -B, -m, pip, --isolated, install, --no-index, --no-deps, --ignore-installed, --no-compile,
+                 --prefix, {expr: 'steps.archive.tempDirectory'}, --find-links, {expr: 'pathJoin("windows", steps.pick.root, "Lib", "ensurepip", "_bundled")'}, pip]
+      - id: noBytecode  # 验证启动器时不在安装目录生成额外的字节码缓存。
+        when: {expr: 'steps.system.platform == "windows"'}
+        use: setEnv
+        params: {name: PYTHONDONTWRITEBYTECODE, scope: run, mode: set, value: "1"}
+      - id: pip
+        when: {expr: 'steps.system.platform == "windows"'}
+        call: installPipLauncher
+        params: {prefix: {expr: 'steps.archive.tempDirectory'}, scripts: {expr: 'steps.paths.scripts'}, name: pip.exe}
+      - id: pip3
+        when: {expr: 'steps.system.platform == "windows"'}
+        call: installPipLauncher
+        params: {prefix: {expr: 'steps.archive.tempDirectory'}, scripts: {expr: 'steps.paths.scripts'}, name: pip3.exe}
       - id: activate
         when: {expr: 'steps.envForm.writeEnv == true'}
         call: activate
