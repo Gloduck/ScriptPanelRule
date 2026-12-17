@@ -1,6 +1,6 @@
 id: blender-mcp
 title: Blender MCP 管理
-description: 为当前用户安装、更新或卸载 Blender 插件，启动 Blender，查看本机连接状态和 MCP 配置。
+description: 为当前用户安装、更新或卸载 Blender 插件，查看本机连接状态和 MCP 配置。
 icon: |-
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
     <rect x="2" y="2" width="60" height="60" rx="14" fill="#243446"/>
@@ -70,11 +70,8 @@ templates:
             - |
               import bpy, json
               addon = bpy.context.preferences.addons.get("blender_mcp")
-              prefs = getattr(addon, "preferences", None)
-              local = getattr(prefs, "bind_address", "localhost") in ("localhost", "127.0.0.1")
               print("BLENDER_MCP_INFO=" + json.dumps(dict(version=bpy.app.version_string,
-                  addons=bpy.utils.user_resource("SCRIPTS", path="addons"), enabled=addon is not None,
-                  local=local and getattr(prefs, "port", 9876) == 9876)))
+                  addons=bpy.utils.user_resource("SCRIPTS", path="addons"), enabled=addon is not None)))
       - {id: line, value: {expr: 'regexExtract(steps.inspect.stdout, "^BLENDER_MCP_INFO=([^\r\n]+)", 1)'}}
       - id: unavailable
         when: {expr: 'steps.inspect.exitCode != 0 || steps.line == null'}
@@ -187,86 +184,10 @@ templates:
       version: {expr: 'steps.blender.info.version'}
       file: {expr: 'steps.blender.file'}
 
-  bridge:
-    inputs: [tools, blender, start]
-    steps:
-      - id: probe  # 仅在本机查询插件握手。启动后独立运行，不继承面板的输入输出管道。
-        use: runCommand
-        params:
-          command: {expr: 'inputs.tools.python'}
-          timeout: 35000
-          args:
-            - -I
-            - -B
-            - -c
-            - |
-              import json, socket, subprocess, sys, time
-              def handshake(deadline):
-                  with socket.create_connection(("127.0.0.1", 9876), timeout=2) as conn:
-                      conn.sendall(b'{"type":"get_addon_info","params":{}}')
-                      data = b""
-                      while len(data) < 65536:
-                          # Blender 启动时先监听端口，主线程完成初始化后才响应。
-                          if deadline is not None:
-                              conn.settimeout(max(0.5, deadline - time.monotonic()))
-                          block = conn.recv(4096)
-                          if not block:
-                              break
-                          data += block
-                          try:
-                              reply = json.loads(data)
-                          except ValueError:
-                              continue
-                          info = reply.get("result", {})
-                          if reply.get("status") == "success" and info.get("name") in ("MCP for Blender", "Blender MCP") and info.get("addon_version"):
-                              version = info.get("blender_version")
-                              if version:
-                                  return "ready" if version == sys.argv[3] else "mismatch"
-                          break
-                  return "busy"
-
-              def probe(deadline=None):
-                  try:
-                      return handshake(deadline)
-                  except ConnectionRefusedError:
-                      return "stopped"
-                  except TimeoutError:
-                      return "timeout" if deadline is not None else "busy"
-                  except (AttributeError, OSError):
-                      return "busy"
-
-              def start():
-                  null = subprocess.DEVNULL
-                  try:
-                      process = subprocess.Popen([sys.argv[1], "--python-expr", "import bpy; bpy.ops.blendermcp.start_server()"],
-                          stdin=null, stdout=null, stderr=null, start_new_session=True)
-                  except OSError:
-                      return "failed"
-                  deadline = time.monotonic() + 25
-                  while time.monotonic() < deadline:
-                      time.sleep(0.5)
-                      state = probe(deadline)
-                      if process.poll() is not None:
-                          return "exited"
-                      if state != "stopped":
-                          return state
-                  return "timeout"
-
-              state = probe()
-              print(start() if state == "stopped" and sys.argv[2] == "start" else state)
-            - {expr: 'inputs.blender.exe'}
-            - {expr: 'if(inputs.start, "start", "status")'}
-            - {expr: 'inputs.blender.info.version'}
-      - id: failed
-        when: {expr: 'steps.probe.exitCode != 0'}
-        finish: {result: failed, message: 无法检查本机 Blender MCP 连接。}
-    outputs:
-      state: {expr: 'trim(steps.probe.stdout)'}
-
 functions:
   - id: install
-    group: 安装管理
-    title: 安装 Blender MCP
+    group: 插件管理
+    title: 安装插件
     steps:
       - {id: record, call: record}
       - id: previous
@@ -292,8 +213,8 @@ functions:
         finish: {result: success, message: {expr: 'concat("已为 Blender ", steps.install.version, " 安装并启用插件。\n插件：", steps.install.file)'}}
 
   - id: upgrade
-    group: 安装管理
-    title: 更新 Blender MCP
+    group: 插件管理
+    title: 更新插件
     steps:
       - {id: record, call: record}
       - {id: tools, call: dependencies}
@@ -304,8 +225,8 @@ functions:
         finish: {result: success, message: {expr: 'concat("已更新 Blender ", steps.update.version, " 的插件，重新启动 Blender 后生效。\n插件：", steps.update.file)'}}
 
   - id: uninstall
-    group: 安装管理
-    title: 卸载 Blender MCP
+    group: 插件管理
+    title: 卸载插件
     steps:
       - {id: record, call: record}
       - {id: blender, call: blender, params: {record: {expr: 'steps.record'}, root: {expr: 'steps.record.selected'}}}
@@ -328,39 +249,8 @@ functions:
       - {id: remove, use: deleteFile, params: {path: {expr: 'steps.blender.file'}}}
       - {id: done, finish: {result: success, message: 已卸载 Blender MCP 插件。}}
 
-  - id: start
-    group: 运行管理
-    title: 启动 Blender
-    steps:
-      - {id: record, call: record}
-      - {id: blender, call: blender, params: {record: {expr: 'steps.record'}, root: {expr: 'steps.record.selected'}}}
-      - id: missing
-        when: {expr: 'steps.blender.previous == null || !steps.blender.info.enabled'}
-        finish: {result: failed, message: 插件缺失或未启用，请先更新插件。}
-      - id: remote
-        when: {expr: '!steps.blender.info.local'}
-        finish: {result: failed, message: 请将插件监听地址设为 localhost，端口设为 9876。}
-      - {id: tools, call: dependencies}
-      - {id: bridge, call: bridge, params: {tools: {expr: 'steps.tools'}, blender: {expr: 'steps.blender'}, start: true}}
-      - id: failed
-        when: {expr: 'steps.bridge.state == "failed"'}
-        finish: {result: failed, message: 无法启动 Blender，请检查程序路径和执行权限。}
-      - id: exited
-        when: {expr: 'steps.bridge.state == "exited"'}
-        finish: {result: failed, message: Blender 提前退出，插件未就绪，请检查图形环境或手动启动 Blender。}
-      - id: mismatch
-        when: {expr: 'steps.bridge.state == "mismatch"'}
-        finish: {result: failed, message: 本机端口 9876 已连接其他版本的 Blender，请先关闭该版本再启动。}
-      - id: busy
-        when: {expr: 'steps.bridge.state == "busy"'}
-        finish: {result: failed, message: 本机端口 9876 未返回有效的 Blender MCP 响应。}
-      - id: waiting
-        when: {expr: 'steps.bridge.state != "ready"'}
-        finish: {result: failed, message: 等待 Blender MCP 插件就绪超时，请检查 Blender 窗口并稍后查看状态。}
-      - {id: done, finish: {result: success, message: Blender MCP 插件已就绪，可在「查看状态」中获取 MCP 配置。}}
-
   - id: status
-    group: 运行管理
+    group: 插件管理
     title: 查看状态
     steps:
       - {id: record, call: record}
@@ -369,7 +259,72 @@ functions:
         finish: {result: success, message: 尚未记录 Blender 安装目录，请先安装 Blender MCP 插件。}
       - {id: blender, call: blender, params: {record: {expr: 'steps.record'}, root: {expr: 'steps.record.selected'}}}
       - {id: tools, call: dependencies}
-      - {id: bridge, call: bridge, params: {tools: {expr: 'steps.tools'}, blender: {expr: 'steps.blender'}, start: false}}
+      - id: probe
+        use: runCommand
+        params:
+          command: {expr: 'steps.tools.python'}
+          timeout: 10000
+          args:
+            - -I
+            - -B
+            - -c
+            - |
+              import json, socket, sys
+              def handshake(conn):
+                  with conn:
+                      conn.settimeout(2)
+                      conn.sendall(b'{"type":"get_addon_info","params":{}}')
+                      data = b""
+                      while len(data) < 65536:
+                          block = conn.recv(4096)
+                          if not block:
+                              break
+                          data += block
+                          if data.lstrip()[:1] not in (b"", b"{"):
+                              break
+                          try:
+                              reply = json.loads(data)
+                          except ValueError:
+                              continue
+                          info = reply.get("result", {})
+                          if reply.get("status") == "success" and info.get("name") in ("MCP for Blender", "Blender MCP") and info.get("addon_version"):
+                              version = info.get("blender_version")
+                              if version:
+                                  return "ready" if version == sys.argv[1] else "mismatch"
+                          break
+                  return "busy"
+
+              def probe():
+                  # Windows 可能超过两秒才返回拒绝连接。
+                  try:
+                      conn = socket.create_connection(("127.0.0.1", 9876), timeout=5)
+                  except ConnectionRefusedError:
+                      return "stopped"
+                  except TimeoutError:
+                      return "connectTimeout"
+                  except OSError:
+                      return "connectError"
+                  try:
+                      return handshake(conn)
+                  except TimeoutError:
+                      return "handshakeTimeout"
+                  except (AttributeError, OSError):
+                      return "busy"
+
+              print(probe())
+            - {expr: 'steps.blender.info.version'}
+      - id: failed
+        when: {expr: 'steps.probe.exitCode != 0'}
+        finish: {result: failed, message: 无法检查本机 Blender MCP 连接。}
+      - id: states
+        value:
+          stopped: 未监听
+          ready: 已就绪
+          mismatch: 已连接其他版本的 Blender，所选版本未连接
+          busy: 端口已占用，未识别到 Blender MCP
+          connectTimeout: 连接超时
+          connectError: 连接失败
+          handshakeTimeout: 已连接，等待插件响应超时
       - id: config
         value:
           mcpServers:
@@ -384,6 +339,5 @@ functions:
             expr: >-
               concat("Blender ", steps.blender.info.version, "\n程序：", steps.blender.exe,
                 "\n插件：", steps.blender.file, "（", if(steps.blender.previous == null, "缺失", if(steps.blender.info.enabled, "已启用", "未启用")), "）",
-                "\n本机连接 127.0.0.1:9876：", if(steps.bridge.state == "ready", "已就绪", if(steps.bridge.state == "mismatch",
-                  "已连接其他版本的 Blender，所选版本未连接", if(steps.bridge.state == "busy", "未识别到 Blender MCP", "未连接"))),
+                "\n本机连接 127.0.0.1:9876：", steps.states[trim(steps.probe.stdout)],
                 "\n\nMCP 配置（stdio）\n", toJson(steps.config))
