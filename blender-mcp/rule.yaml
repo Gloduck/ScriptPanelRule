@@ -30,31 +30,22 @@ templates:
       python: {expr: 'steps.python.path'}
       uvx: {expr: 'steps.uvx.path'}
 
-  record:
+  blender:
+    inputs: [install]
     steps:
       - {id: system, use: getSystemInfo}
-      - {id: directory, value: {expr: 'pathJoin(steps.system.platform, steps.system.userHome, ".blender-mcp")'}}
-      - {id: file, use: getPathInfo, params: {path: {expr: 'pathJoin(steps.system.platform, steps.directory, "install-dir")'}}}
-      - id: read
-        when: {expr: 'steps.file.exists'}
-        use: readFile
-        params: {path: {expr: 'steps.file.absolutePath'}, encoding: UTF-8}
-    outputs:
-      platform: {expr: 'steps.system.platform'}
-      directory: {expr: 'steps.directory'}
-      path: {expr: 'steps.file.absolutePath'}
-      selected: {expr: 'trim(coalesce(steps.read.content, ""))'}
-      executable: {expr: 'if(steps.system.platform == "macos", "Contents/MacOS/Blender", executableName(steps.system.platform, "blender"))'}
-
-  blender:
-    inputs: [record, root]
-    steps:
-      - id: missing
-        when: {expr: 'inputs.root == ""'}
-        finish: {result: failed, message: 请先安装 Blender MCP 插件。}
+      - id: pick
+        title: 请先关闭 Blender，再选择 Blender 安装目录
+        fields:
+          - key: root
+            title: {expr: 'concat(if(steps.system.platform == "macos", "Blender.app 目录", "Blender 安装目录"), if(inputs.install, "（新版首次使用时请先打开 Blender 完成设置迁移，再关闭）", ""))'}
+            type: file
+            mode: directory
+            required: true
+      - {id: executable, value: {expr: 'if(steps.system.platform == "macos", "Contents/MacOS/Blender", executableName(steps.system.platform, "blender"))'}}
       - id: exe
         use: commandExists
-        params: {command: {expr: 'pathJoin(inputs.record.platform, inputs.root, inputs.record.executable)'}}
+        params: {command: {expr: 'pathJoin(steps.system.platform, steps.pick.root, steps.executable)'}}
       - id: invalid
         when: {expr: '!steps.exe.exists'}
         finish: {result: failed, message: 所选目录中找不到 Blender，请检查安装位置。}
@@ -80,7 +71,7 @@ templates:
       - id: unsupported
         when: {expr: 'steps.info.addons == "" || regexExtract(steps.info.version, "^[012][.]") != null'}
         finish: {result: failed, message: 请使用有用户插件目录的 Blender 3.0 或更高版本。}
-      - {id: file, use: getPathInfo, params: {path: {expr: 'pathJoin(inputs.record.platform, steps.info.addons, "blender_mcp.py")'}}}
+      - {id: file, use: getPathInfo, params: {path: {expr: 'pathJoin(steps.system.platform, steps.info.addons, "blender_mcp.py")'}}}
       - id: previous
         when: {expr: 'steps.file.type == "file"'}
         use: readFile
@@ -92,7 +83,14 @@ templates:
               !contains(steps.previous.content, "bl_info") ||
               regexExtract(steps.previous.content, "['\"]name['\"][[:blank:]]*:[[:blank:]]*['\"](MCP for Blender|Blender MCP)['\"]") == null)
         finish: {result: failed, message: 同名文件不属于 Blender MCP，已保留原文件。}
+      - id: installed
+        when: {expr: 'inputs.install && steps.file.exists'}
+        finish: {result: failed, message: 该版本已安装 Blender MCP，请选择「更新插件」。}
+      - id: missing
+        when: {expr: '!inputs.install && !steps.file.exists'}
+        finish: {result: failed, message: 所选版本未安装 Blender MCP 插件。}
     outputs:
+      platform: {expr: 'steps.system.platform'}
       exe: {expr: 'steps.exe.path'}
       info: {expr: 'steps.info'}
       file: {expr: 'steps.file.absolutePath'}
@@ -131,9 +129,8 @@ templates:
           args: [--background, --python-exit-code, "1", --python-expr, {expr: 'steps.script'}, --, enable]
 
   deploy:
-    inputs: [tools, record, root, upgrade]
+    inputs: [tools, blender, upgrade]
     steps:
-      - {id: blender, call: blender, params: {record: {expr: 'inputs.record'}, root: {expr: 'inputs.root'}}}
       - id: work  # 官方命令会批量替换旧插件，先暂存再单独发布目标文件。
         use: createTempDirectory
       - {id: cleanup, rollbackFor: work, use: deleteDirectory, params: {path: {expr: 'steps.work.path'}, recursive: true}}
@@ -147,101 +144,65 @@ templates:
       - id: failed
         when: {expr: 'steps.install.exitCode != 0'}
         finish: {result: failed, message: {expr: 'concat("获取 Blender MCP 插件失败。", trim(steps.install.stderr))'}}
-      - {id: addon, use: readFile, params: {path: {expr: 'pathJoin(inputs.record.platform, steps.work.path, "blender_mcp.py")'}}}
-      - {id: directory, use: createDirectory, params: {path: {expr: 'steps.blender.info.addons'}}}
+      - {id: addon, use: readFile, params: {path: {expr: 'pathJoin(inputs.blender.platform, steps.work.path, "blender_mcp.py")'}}}
+      - {id: directory, use: createDirectory, params: {path: {expr: 'inputs.blender.info.addons'}}}
       - id: publish
         use: createFile
-        params: {path: {expr: 'steps.blender.file'}, content: {expr: 'steps.addon.content'}, overwrite: {expr: 'steps.blender.previous != null'}}
+        params: {path: {expr: 'inputs.blender.file'}, content: {expr: 'steps.addon.content'}, overwrite: {expr: 'inputs.blender.previous != null'}}
       - id: restore
         rollbackFor: publish
-        when: {expr: 'steps.blender.previous != null'}
+        when: {expr: 'inputs.blender.previous != null'}
         use: updateFile
-        params: {path: {expr: 'steps.publish.path'}, content: {expr: 'steps.blender.previous'}}
+        params: {path: {expr: 'steps.publish.path'}, content: {expr: 'inputs.blender.previous'}}
       - id: undo
         rollbackFor: publish
-        when: {expr: 'steps.blender.previous == null'}
+        when: {expr: 'inputs.blender.previous == null'}
         use: deleteFile
         params: {path: {expr: 'steps.publish.path'}}
-      - {id: folder, when: {expr: '!inputs.upgrade'}, use: createDirectory, params: {path: {expr: 'inputs.record.directory'}}}
-      - id: save
-        when: {expr: '!inputs.upgrade'}
-        use: createFile
-        params: {path: {expr: 'inputs.record.path'}, content: {expr: 'inputs.root'}, overwrite: {expr: 'inputs.record.selected != ""'}}
-      - id: restoreRecord
-        rollbackFor: save
-        when: {expr: 'inputs.record.selected != ""'}
-        use: updateFile
-        params: {path: {expr: 'steps.save.path'}, content: {expr: 'inputs.record.selected'}}
-      - id: undoSave
-        rollbackFor: save
-        when: {expr: 'inputs.record.selected == ""'}
-        use: deleteFile
-        params: {path: {expr: 'steps.save.path'}}
       - id: enable
         call: preferences
-        params: {blender: {expr: 'steps.blender'}, action: enable}
-    outputs:
-      version: {expr: 'steps.blender.info.version'}
-      file: {expr: 'steps.blender.file'}
+        params: {blender: {expr: 'inputs.blender'}, action: enable}
 
 functions:
   - id: install
     group: 插件管理
     title: 安装插件
     steps:
-      - {id: record, call: record}
-      - id: previous
-        when: {expr: 'steps.record.selected != ""'}
-        use: commandExists
-        params: {command: {expr: 'pathJoin(steps.record.platform, steps.record.selected, steps.record.executable)'}}
-      - id: installed
-        when: {expr: 'steps.previous.exists == true'}
-        finish: {result: failed, message: 已记录 Blender 安装目录，请直接更新插件。}
       - {id: tools, call: dependencies}
-      - id: pick
-        title: 请先关闭 Blender，再选择安装目录
-        fields:
-          - key: root
-            title: {expr: 'concat(if(steps.record.platform == "macos", "Blender.app 目录", "Blender 安装目录"), "（首次使用新版时，请先启动 Blender 完成设置迁移，再关闭 Blender）")'}
-            type: file
-            mode: directory
-            required: true
+      - {id: blender, call: blender, params: {install: true}}
       - id: install
         call: deploy
-        params: {tools: {expr: 'steps.tools'}, record: {expr: 'steps.record'}, root: {expr: 'steps.pick.root'}, upgrade: false}
+        params: {tools: {expr: 'steps.tools'}, blender: {expr: 'steps.blender'}, upgrade: false}
       - id: done
-        finish: {result: success, message: {expr: 'concat("已为 Blender ", steps.install.version, " 安装并启用插件。\n插件：", steps.install.file)'}}
+        finish: {result: success, message: {expr: 'concat("已为 Blender ", steps.blender.info.version, " 安装并启用插件。\n插件：", steps.blender.file)'}}
 
   - id: upgrade
     group: 插件管理
     title: 更新插件
     steps:
-      - {id: record, call: record}
       - {id: tools, call: dependencies}
+      - {id: blender, call: blender, params: {install: false}}
       - id: update
         call: deploy
-        params: {tools: {expr: 'steps.tools'}, record: {expr: 'steps.record'}, root: {expr: 'steps.record.selected'}, upgrade: true}
+        params: {tools: {expr: 'steps.tools'}, blender: {expr: 'steps.blender'}, upgrade: true}
       - id: done
-        finish: {result: success, message: {expr: 'concat("已更新 Blender ", steps.update.version, " 的插件，重新启动 Blender 后生效。\n插件：", steps.update.file)'}}
+        finish: {result: success, message: {expr: 'concat("已更新 Blender ", steps.blender.info.version, " 的插件，重新启动 Blender 后生效。\n插件：", steps.blender.file)'}}
 
   - id: uninstall
     group: 插件管理
     title: 卸载插件
     steps:
-      - {id: record, call: record}
-      - {id: blender, call: blender, params: {record: {expr: 'steps.record'}, root: {expr: 'steps.record.selected'}}}
+      - {id: blender, call: blender, params: {install: false}}
       - id: confirm
         title: 请先关闭 Blender，再确认卸载
         fields:
           - key: remove
-            title: {expr: 'concat("禁用并删除 ", steps.blender.file, "，移除该插件的偏好设置和安装目录记录？保留 Blender、其他插件和 uv 缓存。")'}
+            title: {expr: 'concat("禁用并删除 ", steps.blender.file, "，移除该插件的偏好设置？保留 Blender、其他插件和 uv 缓存。")'}
             type: bool
             value: false
       - id: cancel
         when: {expr: 'steps.confirm.remove != true'}
         finish: {result: success, message: 已取消卸载。}
-      - {id: clear, use: deleteFile, params: {path: {expr: 'steps.record.path'}}}
-      - {id: restore, rollbackFor: clear, use: createFile, params: {path: {expr: 'steps.record.path'}, content: {expr: 'steps.record.selected'}}}
       - id: disable
         when: {expr: 'steps.blender.info.enabled'}
         call: preferences
@@ -253,11 +214,6 @@ functions:
     group: 插件管理
     title: 查看状态
     steps:
-      - {id: record, call: record}
-      - id: missing
-        when: {expr: 'steps.record.selected == ""'}
-        finish: {result: success, message: 尚未记录 Blender 安装目录，请先安装 Blender MCP 插件。}
-      - {id: blender, call: blender, params: {record: {expr: 'steps.record'}, root: {expr: 'steps.record.selected'}}}
       - {id: tools, call: dependencies}
       - id: probe
         use: runCommand
@@ -269,7 +225,7 @@ functions:
             - -B
             - -c
             - |
-              import json, socket, sys
+              import json, socket
               def handshake(conn):
                   with conn:
                       conn.settimeout(2)
@@ -289,38 +245,38 @@ functions:
                           info = reply.get("result", {})
                           if reply.get("status") == "success" and info.get("name") in ("MCP for Blender", "Blender MCP") and info.get("addon_version"):
                               version = info.get("blender_version")
-                              if version:
-                                  return "ready" if version == sys.argv[1] else "mismatch"
+                              addon = info["addon_version"]
+                              if isinstance(version, str) and version and isinstance(addon, list):
+                                  return dict(state="ready", blender=version, addon=".".join(map(str, addon)))
                           break
-                  return "busy"
+                  return dict(state="busy")
 
               def probe():
                   # Windows 可能超过两秒才返回拒绝连接。
                   try:
                       conn = socket.create_connection(("127.0.0.1", 9876), timeout=5)
                   except ConnectionRefusedError:
-                      return "stopped"
+                      return dict(state="stopped")
                   except TimeoutError:
-                      return "connectTimeout"
+                      return dict(state="connectTimeout")
                   except OSError:
-                      return "connectError"
+                      return dict(state="connectError")
                   try:
                       return handshake(conn)
                   except TimeoutError:
-                      return "handshakeTimeout"
+                      return dict(state="handshakeTimeout")
                   except (AttributeError, OSError):
-                      return "busy"
+                      return dict(state="busy")
 
-              print(probe())
-            - {expr: 'steps.blender.info.version'}
+              print(json.dumps(probe()))
       - id: failed
         when: {expr: 'steps.probe.exitCode != 0'}
         finish: {result: failed, message: 无法检查本机 Blender MCP 连接。}
+      - {id: connection, value: {expr: 'parseJson(steps.probe.stdout)'}}
       - id: states
         value:
           stopped: 未监听
           ready: 已就绪
-          mismatch: 已连接其他版本的 Blender，所选版本未连接
           busy: 端口已占用，未识别到 Blender MCP
           connectTimeout: 连接超时
           connectError: 连接失败
@@ -337,7 +293,6 @@ functions:
           result: success
           message:
             expr: >-
-              concat("Blender ", steps.blender.info.version, "\n程序：", steps.blender.exe,
-                "\n插件：", steps.blender.file, "（", if(steps.blender.previous == null, "缺失", if(steps.blender.info.enabled, "已启用", "未启用")), "）",
-                "\n本机连接 127.0.0.1:9876：", steps.states[trim(steps.probe.stdout)],
+              concat("本机连接 127.0.0.1:9876：", steps.states[steps.connection.state],
+                if(steps.connection.state == "ready", concat("\nBlender 版本：", steps.connection.blender, "\n插件版本：", steps.connection.addon), ""),
                 "\n\nMCP 配置（stdio）\n", toJson(steps.config))
