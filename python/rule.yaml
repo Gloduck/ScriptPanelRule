@@ -334,6 +334,36 @@ functions:
         when: {expr: 'steps.pip.exitCode == 0'}
         use: runCommand
         params: {command: {expr: 'steps.command.python'}, args: [-B, -m, pip, cache, dir]}
+      - id: userBase
+        use: getEnv
+        params: {name: PYTHONUSERBASE, scope: user}
+      - id: base
+        use: runCommand
+        params: {command: {expr: 'steps.command.python'}, args: [-X, utf8, -B, -m, site, --user-base]}
+      - {id: indexEnv, use: getEnv, params: {scope: run, name: PIP_INDEX_URL}}
+      - id: installIndex
+        when: {expr: 'steps.pip.exitCode == 0 && coalesce(steps.indexEnv.value, "") == ""'}
+        use: runCommand
+        params: {command: {expr: 'steps.command.python'}, args: [-X, utf8, -B, -m, pip, config, get, install.index-url]}
+      - id: globalIndex
+        when: {expr: 'steps.installIndex != null && trim(steps.installIndex.stdout) == ""'}
+        use: runCommand
+        params: {command: {expr: 'steps.command.python'}, args: [-X, utf8, -B, -m, pip, config, get, global.index-url]}
+      - id: sources
+        value:
+          - {name: PIP_INDEX_URL, url: {expr: 'steps.indexEnv.value'}}
+          - {name: install.index-url, url: {expr: 'trim(coalesce(steps.installIndex.stdout, ""))'}}
+          - {name: global.index-url, url: {expr: 'trim(coalesce(steps.globalIndex.stdout, ""))'}}
+          - {name: 默认, url: https://pypi.org/simple/}
+      - {id: mirror, value: {expr: 'first(steps.sources, s, coalesce(s.url, "") != "")'}}
+      - id: host
+        value: {expr: 'regexExtract(steps.mirror.url, "^https?://([^/?#]*@)?([^/@?#[:space:]]+)([/?#]|$)", 2)'}
+      - id: index
+        value:
+          expr: >-
+            if(steps.host == null, "无法读取",
+              concat(first(split(steps.mirror.url, "://")), "://", steps.host,
+                coalesce(regexExtract(steps.mirror.url, "^https?://[^/?#]+(/simple/?|/)([?#]|$)", 1), ""), "（", steps.mirror.name, "）"))
       - id: done
         finish:
           result: success
@@ -341,6 +371,10 @@ functions:
             expr: >-
               concat(steps.version.text, "\n解释器：", steps.command.python,
                 "\npip：", if(steps.pip.exitCode == 0, trim(steps.pip.stdout), "当前解释器无法使用 pip"),
+                "\n用户依赖根目录（pip install --user）：", trim(steps.base.stdout),
+                if(coalesce(steps.userBase.value, "") != "" && steps.userBase.value != trim(steps.base.stdout),
+                  concat("\n已保存的用户依赖根目录：", steps.userBase.value, "（新会话生效）"), ""),
+                if(steps.pip.exitCode == 0, concat("\npip 镜像源：", steps.index), ""),
                 if(steps.cache.exitCode == 0, concat("\npip 缓存目录：", trim(steps.cache.stdout)), ""))
 
   - id: switch
@@ -456,14 +490,23 @@ functions:
 
   - id: setCache
     group: pip 配置
-    title: 设置 pip 缓存目录
+    title: 设置 pip 依赖和缓存目录
     steps:
-      - {id: python, call: requirePython}
       - id: pick
         fields:
-          - {key: cache, title: 当前用户的 pip 缓存目录, type: file, mode: directory, required: true}
+          - {key: userBase, title: 用户依赖安装根目录（pip install --user，可选）, type: file, mode: directory}
+          - {key: cache, title: 当前用户的 pip 缓存目录（可选）, type: file, mode: directory}
+      - id: unchanged
+        when: {expr: 'steps.pick.userBase == null && steps.pick.cache == null'}
+        finish: {result: success, message: 未选择目录，已保留原配置。}
+      - {id: python, when: {expr: 'steps.pick.cache != null'}, call: requirePython}
+      - id: base
+        when: {expr: 'steps.pick.userBase != null'}
+        call: changeEnv
+        params: {scope: user, name: PYTHONUSERBASE, mode: set, value: {expr: 'steps.pick.userBase'}}
       - id: save
+        when: {expr: 'steps.pick.cache != null'}
         call: pythonCommand
         params: {python: {expr: 'steps.python.path'}, args: [-B, -m, pip, config, --user, set, global.cache-dir, {expr: 'steps.pick.cache'}]}
       - id: done
-        finish: {result: success, message: {expr: 'concat("已设置当前用户的 pip 缓存目录：", steps.pick.cache)'}}
+        finish: {result: success, message: 已保存所选的 pip 目录设置。}
