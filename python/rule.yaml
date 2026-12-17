@@ -1,0 +1,469 @@
+id: python-env
+title: Python 环境管理
+icon: |-
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="#243649"/>
+    <path fill="#76baf1" d="M31 10c-9 0-12 2-12 8v4h14v3H17c-7 0-9 5-9 11s3 10 9 10h2v-7c0-6 4-10 10-10h9c4 0 6-2 6-6v-5c0-6-4-8-13-8Z"/>
+    <path fill="#ffda65" d="M33 54c9 0 12-2 12-8v-4H31v-3h16c7 0 9-5 9-11s-3-10-9-10h-1v6c0 6-4 9-10 9h-8c-4 0-6 2-6 6v7c0 6 3 8 11 8Z"/>
+    <g fill="#243649"><circle cx="26" cy="16" r="2"/><circle cx="38" cy="48" r="2"/></g>
+  </svg>
+description: 并排安装 Astral 的独立 CPython 发行包，查看、切换和卸载版本，管理当前用户的 pip 配置。
+platforms: [windows, macos, linux]
+
+templates:
+  paths:
+    inputs: [platform, home]
+    steps:
+      - id: bin
+        value: {expr: 'if(inputs.platform == "windows", inputs.home, pathJoin(inputs.platform, inputs.home, "bin"))'}
+    outputs:
+      bin: {expr: 'steps.bin'}
+      python: {expr: 'pathJoin(inputs.platform, steps.bin, if(inputs.platform == "windows", "python.exe", "python3"))'}
+      scripts: {expr: 'pathJoin(inputs.platform, inputs.home, "Scripts")'}
+      ref: {expr: 'if(inputs.platform == "windows", "%PYTHON_HOME%", "${PYTHON_HOME}/bin")'}
+
+  rootInfo:
+    inputs: [home]
+    steps:
+      - {id: system, use: getSystemInfo}
+      - {id: root, use: getPathInfo, params: {path: {expr: 'inputs.home'}}}
+      - id: path
+        value: {expr: 'coalesce(steps.root.realPath, steps.root.absolutePath)'}
+    outputs:
+      path: {expr: 'steps.path'}
+      directory: {expr: 'steps.root.type == "directory"'}
+      shared:
+        expr: >-
+          pathEquals(steps.system.platform, steps.path, pathJoin(steps.system.platform, steps.path, "..")) ||
+          pathEquals(steps.system.platform, steps.path, steps.system.userHome) ||
+          (steps.system.platform != "windows" &&
+            (pathEquals(steps.system.platform, steps.path, pathJoin(steps.system.platform, steps.system.userHome, ".local")) ||
+             any(split("/usr|/usr/local|/opt|/opt/homebrew", "|"), p, pathEquals(steps.system.platform, steps.path, p))))
+
+  checkDistribution:
+    inputs: [home, platform]
+    steps:
+      - {id: root, call: rootInfo, params: {home: {expr: 'inputs.home'}}}
+      - id: shared
+        when: {expr: 'steps.root.shared || !steps.root.directory'}
+        finish: {result: failed, message: 请选择独立的 Python 安装目录，共享前缀和目录链接不能作为版本目录。}
+      - {id: paths, call: paths, params: {platform: {expr: 'inputs.platform'}, home: {expr: 'steps.root.path'}}}
+      - {id: exe, use: getPathInfo, params: {path: {expr: 'steps.paths.python'}}}
+      - id: version  # Unix 发行包的 python3 指向同一 bin 下的 python3.X。
+        value: {expr: 'regexExtract(fileName(inputs.platform, coalesce(steps.exe.realPath, "")), "^python3[.][0-9]+t?$")'}
+      - id: invalidExe
+        when:
+          expr: >-
+            steps.exe.realPath == null ||
+            !pathEquals(inputs.platform, pathJoin(inputs.platform, steps.exe.realPath, ".."), steps.paths.bin) ||
+            (inputs.platform != "windows" && steps.version == null)
+        finish: {result: failed, message: 所选目录缺少本版本的 Python 解释器。}
+      - id: library
+        use: getPathInfo
+        params:
+          path: {expr: 'if(inputs.platform == "windows", pathJoin(inputs.platform, steps.root.path, "Lib", "os.py"), pathJoin(inputs.platform, steps.root.path, "lib", steps.version, "os.py"))'}
+      - {id: venv, use: getPathInfo, params: {path: {expr: 'pathJoin(inputs.platform, steps.root.path, "pyvenv.cfg")'}}}
+      - {id: conda, use: getPathInfo, params: {path: {expr: 'pathJoin(inputs.platform, steps.root.path, "conda-meta")'}}}
+      - id: invalid
+        when: {expr: 'steps.venv.exists || steps.conda.type == "directory" || steps.library.type != "file" || !pathEquals(inputs.platform, steps.library.absolutePath, steps.library.realPath)'}
+        finish: {result: failed, message: 请选择自带标准库的独立 Python 安装目录，不能选择 venv 或 Conda 环境。}
+    outputs:
+      paths: {expr: 'steps.paths'}
+      executable: {expr: 'steps.exe.realPath'}
+
+  pythonCommand:
+    inputs: [python, args]
+    steps:
+      - id: run
+        use: runCommand
+        params: {command: {expr: 'inputs.python'}, args: {expr: 'inputs.args'}}
+      - id: failed
+        when: {expr: 'steps.run.exitCode != 0'}
+        finish: {result: failed, message: {expr: 'concat("Python 命令执行失败。", steps.run.stderr)'}}
+    outputs:
+      text: {expr: 'trim(steps.run.stdout)'}
+
+  currentPython:
+    steps:
+      - {id: system, use: getSystemInfo}
+      - id: command
+        use: commandExists
+        params: {command: {expr: 'if(steps.system.platform == "windows", "python.exe", "python3")'}}
+    outputs:
+      python: {expr: 'steps.command.path'}
+
+  requirePython:
+    steps:
+      - {id: command, call: currentPython}
+      - id: missing
+        when: {expr: 'coalesce(steps.command.python, "") == ""'}
+        finish: {result: failed, message: 请先启用已安装 pip 的 Python。}
+    outputs:
+      path: {expr: 'steps.command.python'}
+
+  verify:
+    inputs: [python]
+    steps:
+      - id: file
+        use: commandExists
+        params: {command: {expr: 'inputs.python'}}
+      - id: missing
+        when: {expr: '!steps.file.exists'}
+        finish: {result: failed, message: 所选目录缺少 Python 解释器。}
+      - id: version
+        call: pythonCommand
+        params: {python: {expr: 'inputs.python'}, args: [-I, -B, --version]}
+      - id: pip
+        call: pythonCommand
+        params: {python: {expr: 'inputs.python'}, args: [-I, -B, -m, pip, --version]}
+    outputs:
+      version: {expr: 'steps.version.text'}
+      pip: {expr: 'steps.pip.text'}
+
+  changeEnv:
+    inputs: [scope, name, mode, value]
+    steps:
+      - id: before
+        use: getEnv
+        params: {scope: {expr: 'inputs.scope'}, name: {expr: 'inputs.name'}}
+      - id: write
+        use: setEnv
+        params: {scope: {expr: 'inputs.scope'}, name: {expr: 'inputs.name'}, mode: {expr: 'inputs.mode'}, value: {expr: 'inputs.value'}}
+      - id: undo
+        rollbackFor: write
+        use: setEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: {expr: 'inputs.name'}
+          mode: {expr: 'if(steps.before.isExpanded, "setExpanded", "set")'}
+          value: {expr: 'steps.before.rawValue'}
+
+  clean:
+    inputs: [scope, platform, home]
+    steps:
+      - {id: paths, call: paths, params: {platform: {expr: 'inputs.platform'}, home: {expr: 'inputs.home'}}}
+      - {id: current, use: getEnv, params: {scope: {expr: 'inputs.scope'}, name: PYTHON_HOME}}
+      - {id: path, use: getEnv, params: {scope: {expr: 'inputs.scope'}, name: PATH}}
+      - id: active
+        value: {expr: 'pathEquals(inputs.platform, steps.current.value, inputs.home)'}
+      - id: fixed
+        when: {expr: 'steps.path.exists && pathListContains(inputs.platform, steps.path.rawValue, steps.paths.bin)'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: remove, value: {expr: 'steps.paths.bin'}}
+      - id: scripts
+        when: {expr: 'inputs.platform == "windows" && steps.path.exists && pathListContains(inputs.platform, steps.path.rawValue, steps.paths.scripts)'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: remove, value: {expr: 'steps.paths.scripts'}}
+      - id: reference
+        when: {expr: 'steps.active && steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.paths.ref)'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: remove, value: {expr: 'steps.paths.ref'}}
+      - id: otherReference
+        value: {expr: 'if(inputs.platform == "windows", "%PYTHON_HOME%\\Scripts", "$PYTHON_HOME/bin")'}
+      - id: removeOther
+        when: {expr: 'steps.active && steps.path.isExpanded && pathListContains(inputs.platform, steps.path.rawValue, steps.otherReference)'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: remove, value: {expr: 'steps.otherReference'}}
+      - id: home
+        when: {expr: 'steps.active'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PYTHON_HOME, mode: set, value: null}
+
+  activate:
+    inputs: [scope, platform, home]
+    steps:
+      - {id: paths, call: paths, params: {platform: {expr: 'inputs.platform'}, home: {expr: 'inputs.home'}}}
+      - {id: previous, use: getEnv, params: {name: PYTHON_HOME, scope: {expr: 'inputs.scope'}}}
+      - id: previousRoot
+        when: {expr: 'coalesce(steps.previous.value, "") != ""'}
+        call: rootInfo
+        params: {home: {expr: 'steps.previous.value'}}
+      - id: clean  # 手动配置的共享前缀可能提供其他系统命令，应保留其 PATH 项。
+        when: {expr: 'steps.previousRoot != null && !steps.previousRoot.shared'}
+        call: clean
+        params: {scope: {expr: 'inputs.scope'}, platform: {expr: 'inputs.platform'}, home: {expr: 'steps.previous.value'}}
+      - id: home
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PYTHON_HOME, mode: set, value: {expr: 'inputs.home'}}
+      - {id: path, use: getEnv, params: {name: PATH, scope: {expr: 'inputs.scope'}}}
+      - id: literalReference  # 保留原本用作目录名的变量标记
+        value:
+          expr: >-
+            steps.path.exists && !steps.path.isExpanded &&
+            regexExtract(steps.path.rawValue, if(inputs.platform == "windows", "%[^%=]+%", "[$]([A-Za-z_][A-Za-z_0-9]*|[{][A-Za-z_][A-Za-z_0-9]*[}])")) != null
+      - id: prepare
+        when: {expr: '!steps.path.isExpanded && !steps.literalReference'}
+        call: changeEnv
+        params:
+          scope: {expr: 'inputs.scope'}
+          name: PATH
+          mode: setExpanded
+          value: {expr: 'if(steps.path.exists, steps.path.rawValue, if(inputs.platform == "windows", "", "${PATH}"))'}
+      - id: scripts
+        when: {expr: 'inputs.platform == "windows"'}
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: prepend, value: {expr: 'if(steps.literalReference, steps.paths.scripts, "%PYTHON_HOME%\\Scripts")'}}
+      - id: bin
+        call: changeEnv
+        params: {scope: {expr: 'inputs.scope'}, name: PATH, mode: prepend, value: {expr: 'if(steps.literalReference, steps.paths.bin, steps.paths.ref)'}}
+      - {id: active, call: currentPython}
+      - id: mismatch
+        when: {expr: '!pathEquals(inputs.platform, steps.active.python, steps.paths.python)'}
+        finish: {result: failed, message: 当前 PATH 中的 Python 未指向所选版本。}
+
+functions:
+  - id: install
+    group: 安装管理
+    title: 安装 Python
+    steps:
+      - {id: system, use: getSystemInfo}
+      - id: manifest
+        use: httpRequest
+        params: {method: GET, url: https://github.com/astral-sh/python-build-standalone/releases/latest/download/SHA256SUMS}
+      - id: unavailable
+        when: {expr: 'steps.manifest.statusCode != 200'}
+        finish: {result: failed, message: 无法获取 Python 独立发行包的版本与 SHA-256 清单。}
+      - id: arch
+        value: {expr: 'if(steps.system.architecture == "x64", "x86_64", if(steps.system.architecture == "x86", "i686", steps.system.architecture))'}
+      - id: target
+        value: {expr: 'if(steps.system.platform == "windows", "pc-windows-msvc", if(steps.system.platform == "macos", "apple-darwin", concat("unknown-linux-", if(steps.system.libc == "musl", "musl", "gnu"))))'}
+      - id: pattern
+        value: {expr: 'concat("^([[:xdigit:]]{64})[[:blank:]]+[*]?(cpython-([0-9]+[.][0-9]+[.][0-9]+)[+]([0-9]{8})-", if(steps.system.platform == "windows" && steps.arch == "aarch64", "(aarch64|x86_64)", steps.arch), "-", steps.target, "-install_only_stripped[.]tar[.]gz)[[:space:]]*$")'}
+      - id: lines
+        value: {expr: 'split(decodeText(steps.manifest.body, "utf-8"), "\n")'}
+      - id: releases
+        value: {expr: 'filter(steps.lines, line, regexExtract(line, steps.pattern) != null)'}
+      - id: options
+        value: {expr: 'sort(distinct(map(steps.releases, line, regexExtract(line, steps.pattern, 3))), "desc", "version")'}
+      - id: noRelease
+        when: {expr: 'listLength(steps.options) == 0'}
+        finish: {result: failed, message: 此发行批次没有本机可用的稳定版 Python。}
+      - id: pick
+        fields:
+          - key: version
+            title: Python 版本
+            type: select
+            required: true
+            options: {from: {expr: 'steps.options'}}
+          - {key: root, title: 安装目录（请选择空目录）, type: file, mode: directory, required: true}
+          - key: githubProxy
+            title: GitHub 下载代理
+            type: select
+            required: true
+            value: direct
+            options:
+              - {label: 直连, value: direct}
+              - {label: 主站 IPv4（gh-proxy.org）, value: gh-proxy.org}
+              - {label: 优选 IPv4（v4.gh-proxy.org）, value: v4.gh-proxy.org}
+              - {label: 优选 IPv4/IPv6（v6.gh-proxy.org）, value: v6.gh-proxy.org}
+              - {label: 自建 IPv4（cdn.gh-proxy.org）, value: cdn.gh-proxy.org}
+      - {id: root, call: rootInfo, params: {home: {expr: 'steps.pick.root'}}}
+      - id: sharedRoot
+        when: {expr: 'steps.root.shared || !steps.root.directory'}
+        finish: {result: failed, message: 请选择专用的空目录，不能安装到共享前缀或目录链接。}
+      - id: scope
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - {id: envAccess, use: checkEnvAccess, params: {scope: {expr: 'steps.scope'}}}
+      - id: envForm
+        when: {expr: 'steps.envAccess.readable && steps.envAccess.writable'}
+        fields:
+          - key: writeEnv
+            title: {expr: 'if(steps.system.isAdmin, "设为系统默认 Python", "设为当前用户的默认 Python")'}
+            type: bool
+            value: false
+      - id: shared
+        value: {expr: 'steps.system.isAdmin && steps.envForm.writeEnv == true'}
+      - {id: contents, use: listDirectory, params: {path: {expr: 'steps.pick.root'}}}
+      - id: notEmpty
+        when: {expr: 'listLength(steps.contents.entries) != 0'}
+        finish: {result: failed, message: 安装目录必须为空。}
+      - id: access
+        use: checkPathAccess
+        params: {path: {expr: 'steps.pick.root'}, traverseFor: {expr: 'if(steps.shared, "allUsers", "currentUser")'}}
+      - id: denied
+        when: {expr: '!steps.access.canCreateFile || !steps.access.canCreateDirectory || (steps.shared && steps.access.canTraverse == false)'}
+        finish: {result: failed, message: 安装目录需要可写；系统默认版本还需要普通用户能进入。}
+      - id: matches
+        value: {expr: 'filter(steps.releases, line, regexExtract(line, steps.pattern, 3) == steps.pick.version)'}
+      - id: selected
+        value: {expr: 'coalesce(first(steps.matches, line, contains(line, concat("-", steps.arch, "-"))), first(steps.matches))'}
+      - id: filename
+        value: {expr: 'regexExtract(steps.selected, steps.pattern, 2)'}
+      - id: url
+        value: {expr: 'concat("https://github.com/astral-sh/python-build-standalone/releases/download/", regexExtract(steps.filename, "[+]([0-9]{8})-", 1), "/", join(split(steps.filename, "+"), "%2B"))'}
+      - id: archive
+        use: downloadFile
+        params:
+          url: {expr: 'if(steps.pick.githubProxy == "direct", steps.url, concat("https://", steps.pick.githubProxy, "/", steps.url))'}
+          sha256: {expr: 'regexExtract(steps.selected, "^[[:xdigit:]]{64}")'}
+      - id: cleanup
+        rollbackFor: archive
+        use: deleteDirectory
+        params: {path: {expr: 'steps.archive.tempDirectory'}, recursive: true}
+      - id: unpack
+        use: extractArchive
+        params: {path: {expr: 'steps.archive.path'}, emptyDestination: {expr: 'steps.pick.root'}, stripRoot: true}
+      - {id: paths, call: paths, params: {platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.root'}}}
+      - {id: verify, call: verify, params: {python: {expr: 'steps.paths.python'}}}
+      - id: activate
+        when: {expr: 'steps.envForm.writeEnv == true'}
+        call: activate
+        params: {scope: {expr: 'steps.scope'}, platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.root'}}
+      - id: grant
+        when: {expr: 'steps.shared'}
+        use: grantPathAccess
+        params: {path: {expr: 'steps.pick.root'}, to: allUsers, access: readExecute, recursive: true}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已安装 ", steps.verify.version, " 到 ", steps.pick.root, if(steps.envForm.writeEnv == true, "，已设为默认版本。", "。"))'}}
+
+  - id: current
+    group: 安装管理
+    title: 查看当前 Python
+    steps:
+      - {id: command, call: currentPython}
+      - id: missing
+        when: {expr: 'steps.command.python == null || steps.command.python == ""'}
+        finish: {result: success, message: 当前 PATH 中找不到 Python。}
+      - id: version
+        call: pythonCommand
+        params: {python: {expr: 'steps.command.python'}, args: [-I, -B, --version]}
+      - id: pip
+        use: runCommand
+        params: {command: {expr: 'steps.command.python'}, args: [-B, -m, pip, --version]}
+      - id: cache
+        when: {expr: 'steps.pip.exitCode == 0'}
+        use: runCommand
+        params: {command: {expr: 'steps.command.python'}, args: [-B, -m, pip, cache, dir]}
+      - id: done
+        finish:
+          result: success
+          message:
+            expr: >-
+              concat(steps.version.text, "\n解释器：", steps.command.python,
+                "\npip：", if(steps.pip.exitCode == 0, trim(steps.pip.stdout), "当前解释器无法使用 pip"),
+                if(steps.cache.exitCode == 0, concat("\npip 缓存目录：", trim(steps.cache.stdout)), ""))
+
+  - id: switch
+    group: 安装管理
+    title: 切换 Python 版本
+    steps:
+      - {id: system, use: getSystemInfo}
+      - id: scope
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - {id: access, use: checkEnvAccess, params: {scope: {expr: 'steps.scope'}}}
+      - id: denied
+        when: {expr: '!steps.access.readable || !steps.access.writable'}
+        finish: {result: failed, message: 无法读写当前范围的环境变量。}
+      - id: pick
+        fields:
+          - {key: home, title: Python 安装根目录, type: file, mode: directory, required: true}
+      - {id: distribution, call: checkDistribution, params: {home: {expr: 'steps.pick.home'}, platform: {expr: 'steps.system.platform'}}}
+      - {id: verify, call: verify, params: {python: {expr: 'steps.distribution.paths.python'}}}
+      - id: bin
+        when: {expr: 'steps.system.isAdmin'}
+        use: checkPathAccess
+        params: {path: {expr: 'steps.distribution.paths.bin'}, traverseFor: allUsers}
+      - id: shared
+        when: {expr: 'steps.system.isAdmin'}
+        use: checkPathAccess
+        params: {path: {expr: 'steps.distribution.executable'}, traverseFor: allUsers}
+      - id: inaccessible
+        when: {expr: 'steps.system.isAdmin && (steps.bin.canTraverse == false || steps.shared.canExecute == false || steps.shared.canTraverse == false)'}
+        finish: {result: failed, message: 普通用户无法执行所选 Python，请检查安装目录的访问权限。}
+      - id: activate
+        call: activate
+        params: {scope: {expr: 'steps.scope'}, platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.home'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已切换到 ", steps.verify.version, "：", steps.pick.home)'}}
+
+  - id: uninstall
+    group: 安装管理
+    title: 卸载指定 Python
+    steps:
+      - {id: system, use: getSystemInfo}
+      - id: pick
+        fields:
+          - {key: root, title: 要卸载的 Python 独立安装目录, type: file, mode: directory, required: true}
+      - {id: distribution, call: checkDistribution, params: {home: {expr: 'steps.pick.root'}, platform: {expr: 'steps.system.platform'}}}
+      - id: scope
+        value: {expr: 'if(steps.system.isAdmin, "system", "user")'}
+      - id: other
+        value: {expr: 'if(steps.system.isAdmin, "user", "system")'}
+      - {id: otherHome, use: getEnv, params: {name: PYTHON_HOME, scope: {expr: 'steps.other'}}}
+      - {id: otherPath, use: getEnv, params: {name: PATH, scope: {expr: 'steps.other'}}}
+      - id: inUse
+        when:
+          expr: >-
+            pathEquals(steps.system.platform, steps.otherHome.value, steps.pick.root) ||
+            (steps.otherPath.exists && (pathListContains(steps.system.platform, steps.otherPath.value, steps.distribution.paths.bin) ||
+            (steps.system.platform == "windows" && pathListContains(steps.system.platform, steps.otherPath.value, steps.distribution.paths.scripts))))
+        finish: {result: failed, message: 另一范围的环境变量仍在使用这个 Python，请先调整对应配置。}
+      - {id: access, use: checkPathAccess, params: {path: {expr: 'steps.pick.root'}, recursive: true}}
+      - id: denied
+        when: {expr: 'steps.access.type != "directory" || steps.access.canDelete != true'}
+        finish: {result: failed, message: 无法完整删除所选 Python 安装目录。}
+      - {id: currentHome, use: getEnv, params: {name: PYTHON_HOME, scope: {expr: 'steps.scope'}}}
+      - {id: running, use: getEnv, params: {name: PYTHON_HOME, scope: run}}
+      - id: inherited
+        when: {expr: 'pathEquals(steps.system.platform, steps.running.value, steps.pick.root) && !pathEquals(steps.system.platform, steps.currentHome.value, steps.pick.root)'}
+        finish: {result: failed, message: 当前进程继承了这个 PYTHON_HOME，请先调整外部启动配置，再从新会话卸载。}
+      - id: confirm
+        title: 确认卸载
+        fields:
+          - key: remove
+            title: {expr: 'concat("卸载 Python 并删除整个目录 ", steps.pick.root, "（包括目录内的包），并清理", if(steps.system.isAdmin, "系统", "当前用户"), "环境变量中指向此版本的配置？")'}
+            type: bool
+            value: false
+      - id: cancel
+        when: {expr: 'steps.confirm.remove != true'}
+        finish: {result: success, message: 已取消卸载。}
+      - id: clean
+        call: clean
+        params: {scope: {expr: 'steps.scope'}, platform: {expr: 'steps.system.platform'}, home: {expr: 'steps.pick.root'}}
+      - {id: remove, use: deleteDirectory, params: {path: {expr: 'steps.pick.root'}, recursive: true}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已卸载 ", steps.pick.root)'}}
+
+  - id: setRegistry
+    group: pip 配置
+    title: 设置 pip 镜像源
+    steps:
+      - {id: python, call: requirePython}
+      - id: pick
+        fields:
+          - key: registry
+            title: 当前用户的 pip 镜像源
+            type: select
+            required: true
+            options:
+              - {label: PyPI 官方源, value: https://pypi.org/simple/}
+              - {label: 清华大学镜像, value: https://pypi.tuna.tsinghua.edu.cn/simple/}
+              - {label: 自定义地址, value: custom}
+      - id: custom
+        when: {expr: 'steps.pick.registry == "custom"'}
+        fields:
+          - {key: url, title: 镜像源地址（HTTP 或 HTTPS）, type: input, required: true}
+      - id: url
+        value: {expr: 'if(steps.pick.registry == "custom", steps.custom.url, steps.pick.registry)'}
+      - id: invalid
+        when: {expr: 'regexExtract(steps.url, "^https?://([[:alnum:]][[:alnum:].-]*|\\[[[:xdigit:]:.]+\\])(:[0-9]+)?(/[^[:space:]?#]*)?$") != steps.url'}
+        finish: {result: failed, message: 请输入包含主机名的 HTTP 或 HTTPS 镜像源地址。}
+      - id: save
+        call: pythonCommand
+        params: {python: {expr: 'steps.python.path'}, args: [-B, -m, pip, config, --user, set, global.index-url, {expr: 'steps.url'}]}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已设置当前用户的 pip 镜像源：", steps.url)'}}
+
+  - id: setCache
+    group: pip 配置
+    title: 设置 pip 缓存目录
+    steps:
+      - {id: python, call: requirePython}
+      - id: pick
+        fields:
+          - {key: cache, title: 当前用户的 pip 缓存目录, type: file, mode: directory, required: true}
+      - id: save
+        call: pythonCommand
+        params: {python: {expr: 'steps.python.path'}, args: [-B, -m, pip, config, --user, set, global.cache-dir, {expr: 'steps.pick.cache'}]}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已设置当前用户的 pip 缓存目录：", steps.pick.cache)'}}
