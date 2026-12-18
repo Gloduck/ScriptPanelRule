@@ -206,6 +206,26 @@ templates:
       home: {expr: 'steps.home.path'}
       platform: {expr: 'steps.home.platform'}
 
+  savePaseoList:
+    inputs: [current, key, value]
+    steps:
+      - id: cli
+        use: commandExists
+        params: {command: paseo}
+      - id: npmShim  # Windows 的 .cmd 无法可靠转发带双引号的 JSON，直接运行同一 npm 安装里的 CLI 入口。
+        value: {expr: 'inputs.current.platform == "windows" && regexExtract(steps.cli.path, "[.][Cc][Mm][Dd]$") != null'}
+      - id: args
+        value:
+          direct: [daemon, config, set, {expr: 'inputs.key'}, {expr: 'inputs.value'}, "--home", {expr: 'inputs.current.home'}]
+          node: [{expr: 'pathJoin("windows", steps.cli.path, "..", "node_modules", "@getpaseo", "cli", "bin", "paseo")'}, daemon, config, set, {expr: 'inputs.key'}, {expr: 'inputs.value'}, "--home", {expr: 'inputs.current.home'}]
+      - id: save
+        call: checkedCommand
+        params:
+          command: {expr: 'if(steps.npmShim, "node", steps.cli.path)'}
+          args: {expr: 'if(steps.npmShim, steps.args.node, steps.args.direct)'}
+    outputs:
+      stdout: {expr: 'steps.save.stdout'}
+
   # 查询所选目录的 daemon 状态；CLI 报已停止时，再用 PID 文件的近期心跳判断状态是否存疑。
   daemonStatus:
     steps:
@@ -769,6 +789,7 @@ functions:
                 show('内置 Web UI（配置）', on(config.features?.webUi?.enabled));
                 const hostnames = config.daemon?.hostnames ?? config.daemon?.allowedHosts;
                 show('绑定域名（配置）', hostnames === true ? '所有域名' : (hostnames || []).join(', ') || '未配置');
+                show('允许来源（CORS 配置）', (config.daemon?.cors?.allowedOrigins || []).join(', ') || '未配置');
                 show('密码（配置）', config.daemon?.auth?.password || process.env.PASEO_PASSWORD ? '已设置' : '未设置');
               } else {
                 show('配置文件', configFile + '（读取或解析失败）');
@@ -961,22 +982,49 @@ functions:
           message: {expr: 'concat("无效域名：", steps.invalidName, "。请每行输入一个域名，例如 paseo.example.com。")'}
       - id: domains
         value: {expr: 'toJson(distinct(map(steps.names, name, toLower(name))))'}
-      - id: cli
-        use: commandExists
-        params: {command: paseo}
-      - id: npmShim  # Windows 的 .cmd 无法可靠转发带双引号的 JSON，直接运行同一 npm 安装里的 CLI 入口。
-        value: {expr: 'steps.current.platform == "windows" && regexExtract(steps.cli.path, "[.][Cc][Mm][Dd]$") != null'}
-      - id: args
-        value:
-          direct: [daemon, config, set, daemon.hostnames, &domainList {expr: 'steps.domains'}, "--home", &domainHome {expr: 'steps.current.home'}]
-          node: [{expr: 'pathJoin("windows", steps.cli.path, "..", "node_modules", "@getpaseo", "cli", "bin", "paseo")'}, daemon, config, set, daemon.hostnames, *domainList, "--home", *domainHome]
       - id: save
-        call: checkedCommand
-        params:
-          command: {expr: 'if(steps.npmShim, "node", steps.cli.path)'}
-          args: {expr: 'if(steps.npmShim, steps.args.node, steps.args.direct)'}
+        call: savePaseoList
+        params: {current: {expr: 'steps.current'}, key: daemon.hostnames, value: {expr: 'steps.domains'}}
       - id: done
         finish: {result: success, message: {expr: 'concat("已保存绑定域名 ", steps.domains, "。\n", steps.save.stdout)'}}
+
+  - id: setPaseoAllowedOrigins
+    group: Paseo 配置
+    title: 设置 Paseo 允许来源（CORS）
+    steps:
+      - id: current
+        call: paseoConfigValue
+        params: {key: daemon.cors.allowedOrigins}
+      - id: original
+        value: {expr: 'join(toArray(steps.current.value), "\n")'}
+      - id: form
+        fields:
+          - key: origins
+            title: 每行一个完整来源，例如 https://paseo.example.com，留空清除
+            type: textarea
+            value: {expr: 'steps.original'}
+      - id: unchanged
+        when: {expr: 'coalesce(steps.form.origins, "") == steps.original'}
+        finish: {result: success, message: 允许来源未变更。}
+      - id: lines
+        value: {expr: 'filter(map(split(coalesce(steps.form.origins, ""), "\n"), line, trim(line)), origin, origin != "")'}
+      - id: invalidOrigin
+        value:
+          expr: >-
+            first(steps.lines, origin, parseEndpoint(coalesce(regexExtract(toLower(origin),
+              "^https?://(([^:/]+|\\[[0-9a-f:.]+\\])(:[1-9][0-9]*)?)$", 1), "")) == null)
+      - id: invalid
+        when: {expr: 'steps.invalidOrigin != null'}
+        finish:
+          result: failed
+          message: {expr: 'concat("无效来源：", steps.invalidOrigin, "。请输入 HTTP 或 HTTPS 来源，不含路径，例如 https://paseo.example.com。")'}
+      - id: origins
+        value: {expr: 'toJson(distinct(map(steps.lines, origin, toLower(origin))))'}
+      - id: save
+        call: savePaseoList
+        params: {current: {expr: 'steps.current'}, key: daemon.cors.allowedOrigins, value: {expr: 'steps.origins'}}
+      - id: done
+        finish: {result: success, message: {expr: 'concat("已保存允许来源 ", steps.origins, "。\n", steps.save.stdout)'}}
 
   # 将用户选择的中继开关写入所选实例的 daemon.relay.enabled，并显示 CLI 的应用结果。
   - id: setPaseoRelay
